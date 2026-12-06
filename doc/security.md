@@ -1,141 +1,150 @@
-# Privilege separation between Agent and Daemon
+# Barnacle Security Specification
 
-## Overview
-
-The goal of Barnacle is to make the installation and configuration as simple and as
-turnkey as possible, putting the burden and onus of configuration on the system
-administrator, and eliminating any application/client-side changes.
-
-Barnacle is divided into two main components: one that runs on the outer scope,
-at the host, bare metal, or supervisor/privileged level called the **daemon**.
-
-The other is the **Agent**, which is injected by a privileged process
-_into_ the client application, and runs with the latter's context and permissions.
+> NOTE: Unlike the other documents in this folder, which are prescriptive,
+> this document is descriptive and explains Barnacle from a security
+> perspective.
 
 
-## Daemon Privileges
+Barnacle uses established technologies in new and innovative ways, but this does
+not mean that it poses any additional security risks. In fact, compared to other
+applications in its class, Barnacle is actually quite limited in its scope.
 
-This is what we know about the daemon so far:
+Barnacle utilizes the following technologies in the following ways:
 
-- being able to view/analyze all inferior PIDs on other processes
-- being able to inject into the process, this requires at least one of:
-  - modifying via `LD_PRELOAD`:
-    - copying binary over to container and/or bind-mounting a volume containing the binary
-    - modifying the command line arguments to allow for injection
-  - live modification/hot patching
-    - using `ptrace(2)` to attach to an existing binary
-    - write pages into binary's address space
-    - mark pages as executable (`mprotect(2)`, `PROT_EXEC`)
-    - modify executable pages (`mprotect(2)`, `PROT_WRITE`)
-- being able to inject/install BPF programs
+### eBPF (`CAP_BPF`)
 
-## Current Landscape
+- **Process discovery (requires `hostPID`)**:
+  Finds processes which match the configuration and checks for outgoing
+  MySQL connections. It then attaches to these processes
 
-The AGENT does not run in a separate container, but rather WITHIN the
-intercepted/injected binary. It must have a way to communicate efficiently with
-the daemon. There are several privileged operations which are currently done
-via an agent-side invocation of `bpf(2)`, both involve modifying/manipulating
-a socket map. These `bpf(2)` system calls may require modifying (elevating)
-the privelges of the agent, something which we must avoid doing.
+- **Socket splicing (uses `CAP_NET_ADMIN`)**:
+  A client process' outbound MySQL socket is temporarily rerouted to a local
+  socket owned by the Barnacle daemon. This socket receives the response from
+  the valkey cache. Once the cache response arrives, the original routing
+  to the MySQL server is restored.
 
-## Goals
+- **Cleanup and sentinel (uses `CAP_PERFMON`, `hostPID`)**:
+  Hooks on (internal) socket closes and (attached) process exit notifications
+  in order to free any resources created by the Barnacle subsystem, such as
+  memory and shared Barnacle locks
 
-### Verify required permissions
+- **Shared memory**:
+  Shared memory is used by all components of the Barnacle system to coordinate
+  resource allocation and propagate configuration. The shared memory region
+  does not (by default) contain any MySQL data or passwords or cryptography
+  keys.
 
-Verify required permissions for the Agent. At the most basic level, the agent
-must be able to read the Barnacle configuration (so it requires at least read-
-only access to some shared state), as a way to relate or correlate SQL statements
-to the `stmts_map`.
+- **System Call Hooks (uses `CAP_NET_ADMIN`)**:
+  agents register and communicate with the BPF-level Barnacle components
+  through private socket options via `getsockopt` and `setsockopt`. These
+  private options do not on their own control any data. Additionally, they
+  can only be called by programs that Barnacle is already attached to, and
+  are unusable by unrelated or rogue processes.
+  
+  Additionally, system calls such as `send`, `recv`, `connect`, `socket`,
+  and `close` are traced -- but the tracing only affects sockets that are
+  connected to MySQL and are specifically selected by the configuration.
+  
 
-The Agent must also be able to request that the daemon temporarily splice a
-MySQL socket over to a daemon-provided `dpipe`.
+- **Restart survival via `bpffs`**:
+  Barnacle state is kept under `/sys/fs/bpf/barnacle`, so a restarted daemon
+  can reconnect to previously-connected processes
 
-### Extend Agent Control Flow
+### Process Modification (`CAP_SYS_PTRACE`)
 
-Rather than opening the shared BPF objects themselves, the Agent will
-'receive' them from the privileged daemon container.
+- Loads the agent runtime into a running client process, avoiding the need of
+  an application restart or the changing of client command line arguments or
+  environment variables.
 
-#### Control Section
+- The agent runtime is only loaded into processes that match the configuration
 
-We introduce a new concept called the Control Section. This is a segment
-of machine code injected into the Agent that provides the agent-side
-mechanics of establishing a bidirectional communication channel between
-Daemon and Agent.
+- **`pidfd_`, `process_vm_` (`CAP_SYS_PTRACE`, `hostPID`)**:
+  These routines are used to create an initial point of entry for the
+  runtime loading. They read and write 4 bytes in the target process, and are
+  not used beyond this. Using this mechanism, we avoid the need for a common
+  filesystem path or socket address that would be shared between the Barnacle
+  daemon and the loaded agent.
 
-```
-extern int bncl_agent_channel[2]; // = {0}; // 0 is agent-side, 1 is daemon-side 
+- **Enable/disable**: the daemon sets a flag in the agent's memory to turn
+  interception on or off (`detach`).
 
-void bncl_agent_channel_init() {
-    static int ctlfd = -1;
-    if (ctlfd != == -1) {
-        assert(0 && "this wasn't supposed to be called twice");
-    }
-    // ....
-    if (0 != socketpair(AF_UNIX, SOCK_STREAM, 0, bncl_agent_channel) {
-        assert(0 && "couldn't establish channel!");
-    }
-}
-```
+### procfs (`CAP_DAC_READ_SEARCH`)
 
-The control section is injected into the target client application, and then
-invokes `socketpair(2)` creating a pair of UNIX sockets. The Control Section
-agent keeps one end of the sockets, and the injector (daemon) takes a handle
-from the other end, using pidfd_getfd.
+- Reads a process's command line, executable and open sockets to decide
+  whether to attach to it.
+- Reads the host name for `status`.
+- Reads the target's `/proc/<pid>/auxv` and memory maps while loading the
+  agent runtime. These files are readable only by the process's owner, so
+  attaching to a process owned by another user (e.g. an application running
+  as `nobody`) needs `CAP_DAC_READ_SEARCH`. It grants reading, not writing,
+  and is not needed for processes owned by the daemon's own user.
 
-Once `bncl_agent_channel_init()` completes, we can read the public
-bncl_agent_channel symbol, which contains the other end of our FD,
-and then call pidfd_getfd on that (e.g. the remote `channel[1]`)
+### `LD_PRELOAD` (alternative to ERTL)
 
-```
-void bncl_agent_channel_bootstrap() {
-    struct msghdr msg = {0};
-    // ....
-    // todo: set up timeout code etc
-    if (recvmsg(bncl_agent_channel[0], &msg, 0) < 0) {
-        // ....
-        assert(0 && "couldn't receive message from socket!");
-    }
-}   
-```
-
-Once the daemon and the agent both have their own ends of the control channel
-the daemon sends over the handles of the relevant BPF maps and arenas using
-`SCM_RIGHTS` (via `bncl_agent_channel_bootstrap`),
-with the agent receiving these maps. This eliminates the map
-needing to be shared via filesystem .
-
-You should handle the exact call sequencing, since this involves
-passing data on a socket between two processes.
-
-The exact call sequence is TBD.
-
-#### Splice Handling via SOCKMAP
-
-Splices can no longer be done using BPF map operations within the agent, since
-those require `CAP_BPF` permissions, which we are now unwilling to grant.
-
-Instead, we will use the control channel established by the Control Section:
-The Agent will request the Daemon to splice one of its sockets.
-
-1. *Agent* sends a `SPLICE_SOCK(0x01)` message over the *Control Socket*
-   (established via the *Control Section* above), including the MySQL
-   (i.e. victim socket) as the payload for an `SCM_RIGHTS` cmsg.
-2. *Daemon* receives this message, and internally splices it to one of the
-    available *Daemon Pipes*.
-3. *Agent* then proceeds to communicate on the spliced socket via the mini-protocol
-   established in the architecture.txt file
-4. *Daemon* un-splices the socket after sending a response (regardless of the response)
+> NOT IMPLEMENTED YET. Would eliminate some but not all privileges
 
 
-#### Optional `LD_PRELOAD` Mode
+## Comparison with other eBPF products
 
-Instead of forcing `ptrace(2)` for the Control Section and binary injection
-we should also offer a more conventional path using `LD_PRELOAD`, accessible
-BPF maps, and an accessible UNIX socket path.
+Settings are those of each product's default Helm chart or manifest.
 
-1. Our `libbnclagent.so` must be accessible from a mounted directory within
-   the client container
-2. A UNIX socket, `bncl.sock` must also be accessible from a mounted directory
-   within the client container
+- `privileged` grants every capability and device.
+- Barnacle can also run with `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE` and
+  `CAP_DAC_READ_SEARCH` instead, since `CAP_SYS_ADMIN` covers its other
+  capabilities.
 
-This provides an alternative that doesn't require ptrace(2)
+| Product | Capabilities | Host namespaces | Scope | bpffs |
+|---|---|---|---|---|
+| **Barnacle** | `BPF`, `PERFMON`, `NET_ADMIN`, `SYS_PTRACE`, `DAC_READ_SEARCH` | PID | MySQL sockets of processes matching the configuration | Recommended |
+| Cilium | `SYS_ADMIN` (`BPF`, `PERFMON`, ...), `NET_ADMIN`, `NET_RAW`, `SYS_MODULE`, `SYS_RESOURCE`, `IPC_LOCK`, `KILL`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`, `SYS_CHROOT`, `SYS_PTRACE` | Network | All traffic on every interface and cgroup of the node | Required |
+| Tetragon | `SYS_ADMIN` (`BPF`, `PERFMON`, ...), `SYS_PTRACE`, `SYS_RESOURCE`, `DAC_OVERRIDE` | Network; host `/proc` | All processes; can kill processes and override syscalls | Required |
+| Datadog system-probe | `SYS_ADMIN` (`BPF`, `PERFMON`, ...), `SYS_PTRACE`, `SYS_RESOURCE`, `NET_ADMIN`, `NET_RAW`, `NET_BROADCAST`, `IPC_LOCK`, `CHOWN`, `DAC_READ_SEARCH` | PID (feature dependent) | All processes, including decrypted TLS payloads | No |
+| Falco | `privileged`; opt-in least-privileged mode: `BPF`, `PERFMON`, `SYS_RESOURCE`, `SYS_PTRACE` | Host `/proc` | Every syscall on the node | No |
+| Pixie | `privileged` | PID, network | All processes, including decrypted TLS and MySQL payloads | No |
+| Grafana Beyla | `privileged`; opt-in reduced mode | PID, network | Processes matching its discovery rules; writes trace context into their memory | No |
+
+- Falco's opt-in least-privileged mode is the closest: it swaps `NET_ADMIN`
+  and `DAC_READ_SEARCH` for `SYS_RESOURCE`.
+- Barnacle does not use the host network namespace.
+- Cilium and Tetragon mount bpffs on the host. Barnacle uses it only for
+  restart survival; without it, processes attached by a previous daemon
+  cannot reconnect to a new one.
+
+## Container Security Profiles
+
+| Mechanism | Effect on Barnacle | Required setting |
+|---|---|---|
+| Seccomp `RuntimeDefault` | Allows `bpf`, `perf_event_open`, `ptrace`, `process_vm_readv`/`writev` and `pidfd_getfd` once the matching capability is granted | None |
+| AppArmor runtime default profile | Denies ptrace across profiles, including the host's PID 1 | `appArmorProfile: Unconfined` (as Cilium, Tetragon, Datadog) |
+| SELinux `container_t` | Separates containers by MCS label, denying access to other containers' processes | `seLinuxOptions.type: spc_t` (as Cilium, Datadog) |
+
+## Alerts from Intrusion Detection Tools
+
+Intrusion detection tools on the node (Falco, Tetragon, Datadog Workload
+Protection) watch syscalls for unusual patters. So Barnacle's agent loading
+may trigger warnings on these tools. For example, with Falco:
+
+| Rule | Default | Triggered by | Allowlist |
+|---|---|---|---|
+| `PTRACE attached to process` | Enabled | Agent ERTL | `bncl-daemon` in `known_ptrace_binaries` |
+| `BPF Program Not Profiled` | Disabled (incubating) | Daemon start | `bncl-daemon` in `bpf_profiled_binaries` |
+
+
+
+With Falco at least, it is possible to submit a Barnacle exclusion to their
+[official repository](https://github.com/falcosecurity/rules)
+
+## Security Requirements for other components
+
+
+### Runtime Loading Mode (default)
+
+**NONE.**
+
+Barnacle requires no special permissions to be granted to target
+applications. This is by design.
+
+### LD_PRELOAD Mode (Not Yet Implemented)
+
+A shared filesystem and/or TCP socket access between the Barnacle daemon and
+any client application container.

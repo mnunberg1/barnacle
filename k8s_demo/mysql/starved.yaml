@@ -1,0 +1,22 @@
+# Layered on top of values.yaml to starve MySQL: a 64MB buffer pool (the data
+# is ~180MB, so most reads go to disk) and half a CPU.
+mysql:
+  configuration: |
+    general_log=ON
+    general_log_file=/var/lib/mysql/general.log
+    # Whole statements in performance_schema, so PMM's Query Analytics shows
+    # Django's long queries in full.
+    max_digest_length=4096
+    performance_schema_max_digest_length=4096
+    performance_schema_max_sql_text_length=4096
+    # A page can run dozens of statements; keep the slow one in the history
+    # long enough for Query Analytics to sample it as an example.
+    performance_schema_events_statements_history_size=200
+    innodb_buffer_pool_size=64M
+  resources:
+    requests:
+      memory: 2Gi
+      cpu: 500m
+    limits:
+      memory: 4Gi
+      cpu: 500m

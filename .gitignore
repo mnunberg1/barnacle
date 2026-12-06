@@ -1,6 +1,5 @@
 build/
 build-cmake/
-build-shim/
 cmake-build-*/
 .idea/cmake.xml
 __pycache__/
@@ -15,13 +14,10 @@ build/
 *.bak
 compile_commands.json
 
-# Real, per-deployment barnacle config: which processes to attach to and which
-# queries to cache is specific to each machine/deployment. Copy the checked-in
-# config/*.example templates to these paths and fill in local values. The
-# demo's own config lives under demo/config/ and is checked in as-is, since
-# it is pinned to the reproducible docker-compose environment rather than any
-# particular machine.
+# Per-deployment config; copied from config/*.example.
 /config/barnacle.conf
-/config/cache.list
+/config/statements.yaml
+scratch
+dev/ide_sysroot/
 # hard-linked copies kept away from AI tooling
 *-edit.*

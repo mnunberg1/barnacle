@@ -1,0 +1,10 @@
+{% extends "shop/base.html" %}
+{% block title %}Breed leaderboard{% endblock %}
+{% block content %}
+<h1 style="margin-top:28px">Dairy breed leaderboard</h1>
+<p class="muted">Rated by reviews since {{ since|date:"M j, Y" }}.</p>
+<div class="panel"><table>
+  <tr><th>Breed</th><th>Rating</th><th>Reviews</th><th>Goats</th><th>Top price</th></tr>
+  {% for b in rows %}<tr><td><span class="chip-dot" style="background:{{ b.color }}"></span><a href="{% url 'breed' b.slug %}">{{ b.name }}</a></td><td>{{ b.rating|floatformat:2 }}</td><td>{{ b.reviews_n }}</td><td>{{ b.goats_n }}</td><td>${{ b.top_price|floatformat:0 }}</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

@@ -1,0 +1,33 @@
+{
+  "dashboard": {
+    "uid": "barnacle",
+    "title": "Barnacle",
+    "tags": [
+      "barnacle",
+      "valkey"
+    ],
+    "editable": false,
+    "refresh": "10s",
+    "time": {
+      "from": "now-15m",
+      "to": "now"
+    },
+    "panels": [
+      {
+        "id": 1,
+        "type": "barnacle-panel",
+        "title": "Barnacle query cache",
+        "options": {
+          "view": "control"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 0,
+          "w": 24,
+          "h": 40
+        }
+      }
+    ]
+  },
+  "overwrite": true
+}

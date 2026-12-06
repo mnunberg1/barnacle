@@ -1,0 +1,42 @@
+# Runs lock-tables.sh against the client app's database. The script comes from the
+# "locker" ConfigMap:
+#   kubectl create configmap locker --from-file=k8s_demo/lock-tables.sh
+# Table, hold and pause are the three args below.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: locker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: locker
+  template:
+    metadata:
+      labels:
+        app: locker
+    spec:
+      containers:
+        - name: locker
+          image: percona/percona-server:8.4.11-11.1
+          command: ["sh", "/scripts/lock-tables.sh"]
+          args: ["shop_review", "5", "10"]
+          env:
+            - name: DB_HOST
+              value: mysql-mysql-proxy
+            - name: DB_USER
+              value: user
+            - name: DB_NAME
+              value: shop
+            - name: MYSQL_PWD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-user
+                  key: password
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+      volumes:
+        - name: scripts
+          configMap:
+            name: locker

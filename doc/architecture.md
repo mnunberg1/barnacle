@@ -1,6 +1,6 @@
 # BARNACLE
 
-The goal of this project is to provide a transparent injectable
+The goal of this project is to provide a transparent, externally runtime-loaded
 caching layer that can accelerate query times for administrator-selected
 queries.
 
@@ -8,6 +8,15 @@ The cache should require little-to-no configuration on the
 administration/platform end, and *zero* configuration on the application
 or user.
 
+### Other docs and references
+
+This document is now quite large, and will reference other documents that are
+considered to be self-contained
+
+- Misc. types in `misctypes.md`
+- Configuration Options in `config-options.md`
+
+This document also references some misc types in `misctypes.md`
 
 ## Operational Overview
 
@@ -61,6 +70,10 @@ This is the Barnacle Server component, and it runs in its own context, not
 within the context of the client. It serves as a coordinator and communicated
 with the *agent*.
 
+> NOTE: For the time being, only ONE daemon can run per kernel. The Daemon
+> should check in the daemon control block (within the arena) whether an
+> existing daemon is running 
+
 
 #### KAgent (previously KClient)
 
@@ -91,6 +104,15 @@ Agent, UAgent, Daemon, and KAgent
 
 This is a block of memory and is intended to contain control information rather
 than heavier data (though it may contain that as well!)
+
+#### Statement Map/Lookup
+
+This is the lookup mechanism that agents use to check whether an outgoing
+SQL statement should be cached, or proceed with normal application flow. We
+don't specify the type of implementation as of now, but it must be something
+quick enough to allow non-cachable queries to pass through.
+
+It lives within shared memory between daemon and agent.
 
 ## Connection Model
 
@@ -504,6 +526,13 @@ the BPF (kernel) level, so that we can signal both to the agent and to the
 application when a response is ready from the cache _without_ blocking the main
 application.
 
+> NOTE: We should NEVER block on the cache fetch. When we intercept the read
+> function, we are acting EXACTLY like the user would have expected a *real*
+> read to function, meaning that if the original socket is non-blocking and no
+> data is available to read immediately from the daemon, we return EWOULDBLOCK
+> or EAGAIN. Calls to CACHE_GET should be able to buffer in case the daemon is
+> slow to respond.
+
 #### Cache States
 
 When the agent makes a cache request, one of three states are possible
@@ -549,14 +578,12 @@ to outline the layout of the components.
 ### Statement
 
 ```c++
-
+// example only
 struct Statement {
     // the "text" of the statement. in the future this could be something
-    // more expansive, but it should uniquely identify this statement
+    // more expansive, but it should uniquely identify this statement.
+    // Allocated from the arena allocator.
     const char *stmt_name;
-    
-    // universal numeric ID
-    uint32_t stmt_id;
     
     // When the statement last changed state
     uint32_t mtime;
@@ -577,9 +604,16 @@ struct Statement {
     
     State state = Uncached;
     
+    // reference count for modification/deletion
+    uint32_t refcount;
+    
+    // how many times a cached result was returned for this query
+    // (for statistics) -- this is never reset
+    uint32_t hitcount;
+    
     // the implementation can be a simple vector, char, or whatever. We're
     // leaving this open for the event where the contents are more structured
-    RowData *data;    
+    RowData *data;
 };
 
 class RowData {
@@ -593,11 +627,29 @@ The statement map is simply where statements can be found, and are based on
 the configuration rules.
 
 ```c++
-class StatementMap {
-public:
-    std::vector<Statement*> by_id;
-    std::unordered_map<std::string,Statement*> statements;
+struct bncl_stmt_map {
+    // This is dependent on the kind of statement lookup implementation being
+    // used
     // each statement is independently allocated.. of course
+    // See data-and-queires.
+    
+    // This should be shared in shmem or bpf arena
+};
+```
+
+```c++
+// this is the query class used as input to find a corresponding statement
+class Query {
+public:
+    bool parse(std::string_view);
+};
+
+// class used to find statements based on query input
+class StatementLookup {
+    enum Options {
+        // ...
+    };
+    Statement* find(const Query& query, Options options);
 };
 ```
 
@@ -616,6 +668,10 @@ class AgentStmtState {
     // the statement
     Statement *stmt;
     
+    // slot inside the lease block that this statement corresponds to. Needed
+    // to handle proper ownership of statements.
+    uint32_t lease_slot;
+    
     // The DPipe ID acquired from the daemon, this ID must be released
     // when the statment operation is completed.
     uint32_t dpipe_id;
@@ -624,8 +680,83 @@ class AgentStmtState {
         CacheFetch, // fetching from cache
         OriginReadThrough, // reading from origin, relay back to server
     };
+    
 };
 ```
+
+### Agent
+
+This is the agent itself. I'm not making this a singleton class even though
+it effectively is one. The agent class provides a neat namespace under which
+agent-level functions are executed
+
+```c++
+class Agent {
+public:
+    // get the singletone
+    static Agent& instance();
+
+    // finds the statement and returns it with its refcount incremented
+    // or nullptr if no statement is found.
+    // Internally calls StatementLookup::find
+    Statement* findStatement(const Query&, StatementLookup::Options) const;
+
+    // releases statement, decrementing its reference count
+    void releaseStatement(Statement* statement) const {
+        auto& leases = AgentRegistration::leases();
+
+        std::lock_guard lg(lease_lock);
+        auto idx = stmt2lease.find(statement);
+        auto& lease = leases[*idx];
+
+        // decrements here
+        if (--lease.refcount == 0) {
+            stmt2lease.erase(idx);
+            Freelist::push(leases, idx);
+        }
+    }
+
+private:
+    // clears process-local resources and locks, used on a forked child
+    void releaseProcessResources();
+    
+    // statement lookup object, taken from configuration. TBD of how this is
+    // implemented, but see data-and-queries for the interface. This also holds
+    // a refcount within the lease system.
+    StatementLookup* lookup;
+
+    mutable std::mutex lease_lock; // for acquiring leases
+    mutable std::mutex reconn_lock; // for reconnecting
+    
+    mutable std::unordered_map<ArenaPtr<Statement, MainArena>,uint32_t> stmt2lease;
+    static Agent singleton;
+    Agent(); // don't allow construction outside the singleton
+};
+```
+
+#### Statements
+
+Statements are obtained through `Agent::findStatement()`, which takes a lease
+on the statement:
+
+- If the agent has no lease on the statement, it pops a slot off the lease
+  table's freelist, stores the statement's arena pointer in it, and
+  increments the statement's refcount.
+- If it already holds one (`stmt2lease`), only the lease's refcount is
+  incremented.
+- If the agent is not connected, findStatement will attempt to connect and
+  register the agent.
+
+`Agent::releaseStatement()` reverses this. When the lease's refcount reaches
+zero, the slot is pushed back onto the freelist and the statement's refcount
+is decremented.
+
+The lease table belongs to the agent for the lifetime of its process. The
+agent may be multi-threaded, so access is serialized by `lease_lock`.
+
+Statements are not permanent objects, and may be removed through configuration
+changes. In such cases, Barnacle ensures that agents holding on to old
+statements still function correctly, and the refcount part of that system.
 
 ### DPipe
 
@@ -637,6 +768,7 @@ originated from the origin server.
 
 This allows clients to utilize whatever existing I/O infrastructure they had
 in place, since the redirection happens at the kernel layer and not the client
+
 layer, it doesn't matter if synchronous or asynchronous non-blocking I/O is
 used.
 
@@ -647,20 +779,25 @@ rather than leaving existing agent connections hanging.
 
 
 ```c++
-struct DPipe {
+struct DPipe {    
+    // we'll speak more about this field later on.
+    uint32_t state;
+};
+```
+
+Then the daemon-specific version of the DPipe, holding its own file descriptors
+
+```c++
+struct DaemonDPipe {
     // daemon end, the daemon reads to and writes from this
     int daemon_fd;
-    
+
     // inactive fd, because I/O is actually redirected at the kernel level
     int client_fd;
-    
-    
+
     // the original FD passed via SCM_RIGHTS, to the daemon. This is used for
     // splicing and unsplicing
     int spliced_fd;
-    
-    // we'll speak more about this field later on.
-    uint32_t state;
 };
 ```
 
@@ -704,7 +841,7 @@ and change their egress path, meaning it can monitor a socket (let's call it
 `A`) and instead of it going to the other end of `A`, the installed hook
 actually redirects to socket `B`. But this must be done explicitly and for
 each message. So while from a higher level it seems as if the socket is spliced,
-what is actually happens is less glamorous; an injected function simply captures
+what is actually happens is less glamorous; an ERTL-loaded function simply captures
 data going from one place and shoves it in another place.
 
 The sequence is thus, for Agent-Daemon:
@@ -766,6 +903,29 @@ struct {
 
 ### Control Socket
 
+#### Command/Protocol Framing
+
+Commands follow a simple format of
+
+```
+[OPCODE][PAYLOAD]
+```
+
+If the command has options associated with it, they can be specified as so
+```
+[OPCODE][num_options][option1,value1][option2,value2][option3,value3]
+```
+
+and so on
+
+If payload is variable length then the size is prefixed before the payload
+If the payload is fixed length then no such prefixing is needed.
+
+The LLM should create a parsing state machine for each command, rather than
+trying to create an abstract command parser.
+
+The response format is the same, though most responses are just status codes.
+
 ### Splicing and Allocation
 
 #### Design Consideration and Rationale
@@ -813,6 +973,9 @@ struct DPipe {
 
 #### Splicing Command
 
+Commands and statuses are referred to by name throughout this document. Their
+numeric encoding is an implementation detail.
+
 These are the parameters for a splice command and response over the control
 channel. The agent should issue this request when it discovers a cachable
 SQL query.
@@ -820,13 +983,22 @@ SQL query.
 ##### Request
 
 - **Channel**: Control Channel
-- **Command**: `SPLICE(0x01)`
+- **Command**: `SPLICE`
 - **Data**: MySQL Origin Server socket, passed via `SCM_RIGHTS`
 
 ##### Response
 
-- **Status**: `OK(0x00)`
+- **Status**: `OK` (on success)
 - **Data**: DPipe ID
+
+
+- **Status**: `NOT_FOUND` (if the freelist is empty)
+> Note that the DPipe array should be sufficiently large as to prevent this from
+> ever happening
+
+> NOTE: Despite the blanket ban on not blocking, because the splice command is
+> essentially a data-less RPC call and has a timeout in the milliseconds, it is
+> acceptable to block here, as long as the timeout is honored.
 
 ##### Semantics
 
@@ -872,9 +1044,11 @@ bool Agent::splice(OConn& oc) {
     if (!bncl_ctrl_g.enabled) {
         return false; // disabled...
     }
-    
+
     // do we have a valid socket?
-    ensureControlSocket();
+    if (!ensureControlSocket()) {
+        return false;
+    }
     
     requestSpliceCommand(oc);
 }
@@ -885,8 +1059,8 @@ bool Agent::splice(OConn& oc) {
 ###### Requesting Cache
 
 - **Channel**: DPipe
-- **Command**: `CACHE_GET(0x02)`
-- **Data**: Statement ID
+- **Command**: `CACHE_GET`
+- **Data**: Statement arena pointer
 - **Options**: `wait_pending=<seconds>`
 
 `wait_pending` is used when retrieving a query that is pending, in this case
@@ -905,10 +1079,10 @@ class AgentConn; // represents an agent connection..
 class StatementCacheWaitQueue {
 public:
     // adds a waiter connection. this connection waits until deadline
-    void addWaiter(uint32_t stmt_id, AgentConn* conn, uint32_t deadline);
+    void addWaiter(ArenaPtr<Statement, MainArena> stmt, AgentConn* conn, uint32_t deadline);
     
     // notify the subsystem that information for a statement is now available
-    void popWaiters(uint32_t stmt_id, std::vector<AgenTConn*>& conns);
+    void popWaiters(ArenaPtr<Statement, MainArena> stmt, std::vector<AgentConn*>& conns);
     
     // when an agent connection dies, we need to remove it from the wait list
     void clearConn(AgentConn *conn);
@@ -923,12 +1097,12 @@ private:
     
     // 1) soonest expiry time (for handling timed-out requests)
     // 2) agent connections (for clearing killed agents)
-    // 3) statement ids (for handling newly-received row data)
+    // 3) statements (for handling newly-received row data)
 };
 ```
 
 When `wait_pending` is specified, the daemon invokes
-`queue->addWaiter(stmt_id, conn, time()+wait_pending)`
+`queue->addWaiter(stmt, conn, time()+wait_pending)`
 
 The daemon should have a timer incorporated into its event loop, and it should
 fire no later than `queue->getDeadline()`. When the timer elapses, the
@@ -936,7 +1110,7 @@ fire no later than `queue->getDeadline()`. When the timer elapses, the
 expired clients.
 
 When a statement's data is received via `CACHE_PUT` then
-`queue->popWaiters(id, waiting_clients)` is invoked, which will bring those
+`queue->popWaiters(stmt, waiting_clients)` is invoked, which will bring those
 clients back in to play and have the daemon send the results on their respective
 connections.
 
@@ -944,17 +1118,17 @@ connections.
 
 Status can be one of:
 
-- `NOT_FOUND(0x00)`:
+- `NOT_FOUND`:
     The cache does not have the value, and the client needs to fetch the result
-    and send it to the cache (using the `CACHE_SET(0x03)` command)
+    and send it to the cache (using the `CACHE_PUT` command)
     > todo: we can also write the result directly to a shared memory segment 
     > or use a ringbuffer to send (and presumably copy) the response data
 
-- `CACHE_RESULT(0x01)`:
+- `OK`:
     The local cache has the data; the exact number of bytes will follow. Note that
     the agent must still separately unsplice the socket
 
-- `CACHE_ERROR(0xff)`:
+- `ERROR`:
     There was an error reaching the cache server, or something else is malformed.
     Don't try to cache this response.
 
@@ -963,8 +1137,8 @@ Status can be one of:
 
 In the event that the DPipe controls `NOT_FOUND`, it means that one client must
 fetch the actual result set, and THEN upload the data back to the cache. This
-should be done through a `CACHE_SET` command which uploads the row data for a
-given statement ID.
+should be done through a `CACHE_PUT` command which uploads the result set for a
+statement
 
 > TODO: Currently this goes over the control channel, but it should ideally
 > save the data to some shared memory area, and pass only the fd of the saved
@@ -972,12 +1146,20 @@ given statement ID.
 
 - **Channel**: Control
 - **Command**: `CACHE_PUT`
-- **Data**: <row data>
-- **Options**: `error=xxx`
+- **Data**: <statement arena pointer>,<result set>
+- **Data**: <error> in the case of error.
 
-If `error` is set, then it means there is an SQL error from this statement
-and instead of caching the rows, it should return an error for future queries.
+The SQL server may return an error instead of data. This error may either be due
+to the query being malformed, the server being temporarily unavaialable, or
+the client not being authorized to issue that query. In any event, 
 
+If the SQL query returned an error instead of a result set, then the server
+should either error out the other waiters, or have another leader be elected.
+The client that issued the error should return the error to its own application
+(remember the cache is supposed to be as transparent as possible, and the answer
+from the SQL server is always authoritative)
+
+See the *Data Format* section for information on how the row data is stored
 
 ###### Electing a Cache Reader
 
@@ -1011,8 +1193,7 @@ What follows are several scenarios:
 ### DPipe Implementation
 
 When the daemon starts up, it populates the `bncl_dpipes` array with `DPipe`
-structures. Note that at this point, it does not need to create the sockets,
-and it is sufficient to set `daemon_fd` and `client_fd` to the value `-1`.
+structures.
 
 It also populates the `bncl_dpipe_freelist` to contain all of the indexes of
 `0..DPIPE_MAX-1`
@@ -1032,6 +1213,17 @@ channel and receives a DPipe ID as a response. Here's what the daemon does:
 3. Places the DPipe ID into the per-agent register, this register is used by
    the daemon to clean up data when an agent disappears
 
+
+The daemon itself has its own shadow structure for a DPipe that contains the
+file descriptors which allow communication. These are not stored inside the main
+DPipe structure because a file descriptor is specific to a process, and useless
+outside of the process which owns it.
+
+The daemon-specific DPipe shadow structures can also be stored in an array, but
+within Daemon-specific memory, rather than shared. Because it is stored in an
+array, it becomes easy to find the ID: simply look at the memory offset
+from the base, and then divide that by the size of the object; that's the ID,
+and that can be used to find the corresponding shared `DPipe` object.
 
 ##### `sk_msg` Implementation
 
@@ -1073,7 +1265,7 @@ To release a dpipe, the agent invokes a `setsockopt(2)` call with a custom
 level and arguments (TODO: look at this in more detail).
 
 - **Channel**: `setsockopt`
-- **Command**: `BNCL_CTL_UNSPLICE`
+- **Option**: `SO_BNCL_UNSPLICE`
 - **Data**: DPipe ID
 
 Implementation:
@@ -1118,6 +1310,7 @@ void bncl_close_agent_sock(struct bpf_sock* sk) {
     // llm: handle return values
 }
 
+// note this is just an example, we have quite a few SOL_BNCL options!
 SEC ("cgroup/setsockopt")
 int bncl_setsockopt(struct bpf_sockopt* ctx) {
     struct bpf_sock* sk = ctx->sk;
@@ -1177,8 +1370,8 @@ the daemon.
 The crash handler will go through all active DPipes and set their state to
 `DPipe::ReapDaemon`; `sk_msg` programs will check for this and refuse to
 pass messages. Likewise, the agent I/O functions will check the dpipe state
-and if `dpipe->state == ReapDeaemon`, it should immediately release the DPipe
-via the the `UNSPLICE` socket option.
+and if `dpipe->state == ReapDaemon`, it should immediately release the DPipe
+via the `UNSPLICE` socket option.
 
 But the real point of this queue is for the daemon to send bytes of data on
 this queue so that clients waiting on read-ready get unstuck.
@@ -1242,14 +1435,38 @@ being used by the agent's sockets are now free. This requires us to hook on
 to close events in the Agent's process.
 
 ```c++
-SEC("fentry/inet_release")
-int BPF_PROG(on_inet_release, struct socket *sock) {
-    if (!sock) {
-        // no socket..
+SEC("cgroup/sock_release")
+int on_sock_release(struct bpf_sock *sk) {
+    // checks if it has sk_storage and then unsplices it..
+    bncl_close_agent_sock(sk);
+    return 1;
+}
+```
+
+
+Note that not merely do we act when individual DPipe sockets are closed
+post-crash, but also to the closing of the actual process. A
+`sched_process_exit` hook checks `bncl_proc_agentreg_map` to see if it
+contains a valid agent registation block. If it does, then any leases that are
+part of that registration block have their refcount decremented.
+
+```c++
+SEC("tracepoint/sched/sched_process_exit")
+void exit_handler() {
+    // check if this is the last thread that's exiting..
+    __u64 reg = bncl_proc_agentreg_map[self_pid];
+    if (!reg) {
         return 0;
     }
-    // checks if it has sk_storage and then unsplices it..
-    bncl_close_agent_sock(sock);
+    bncl_proc_agentreg_map.erase(self_pid);
+    if (!BNCL_AGENT_REG_VALID(reg)) {
+        return 0;
+    }
+
+    // drops every lease's statement refcount, removes the agentid => pid
+    // mapping and releases the registration block
+    bncl_agent_reg_release(reg);
+    return 0;
 }
 ```
 
@@ -1259,7 +1476,7 @@ If a daemon crashes, we need to mark it as unusable to the Agent (via changing
 the state). Because we create these sockets, we can install a sockops program
 on them to observe them when they crash. This allows us to quickly send data
 back to the client to 'wake up' the potentially stuck sockets, notifying them
-of the error (via dpipe->status)
+of the error (via `dpipe->state`)
 
 ```c++
 
@@ -1278,34 +1495,29 @@ struct {
 
 
 SEC("sockops")
-int monitor_daemon_close(struct bpf_sock_ops *skops)
-{
-    if (!skops->sk)
-    {
+int monitor_daemon_close(struct bpf_sock_ops *skops) {
+    if (!skops->sk) {
         // no socket..
         return 0;
     }
-    if (skops->op != BPF_SOCK_OPS_STATE_CB || skops->args[1] != BPF_TCP_CLOSE)
-    {
+    if (skops->op != BPF_SOCK_OPS_STATE_CB || skops->args[1] != BPF_TCP_CLOSE) {
         // normal handling
         return 0;
     }
     
     // otherwise, CAS the socket's state..
     struct bncl_daemon_dpinfo dpi = bpf_sk_storage_get(&bncl_map_dpinfo, skops->sk, 0, 0);
-    if (!dpi)
-    {
+    if (!dpi) {
         // i.e. no ID found?? just pass.. it's not our socket, somehow..
     }
     
     DPipe *dp = &bncl_dpipes[dpi.dpipe_id];
-    
+
     // switch state atomically from busy to ReapDaemon -- state can also be
     // ReapClient, which implies ReapDaemon, and will be picked up during the
     // next instantiation of the daemon.
     old_st = CAS(&dp->state, DPipe::Busy, DPipe::ReapDaemon);
-    if (old_st != DPipe::Busy)
-    {
+    if (old_st != DPipe::Busy) {
         // so it's not a stuck client, we don't need to put it inside the queue
         // return ....
     }
@@ -1316,6 +1528,15 @@ int monitor_daemon_close(struct bpf_sock_ops *skops)
     // fill in the blanks..
 }
 ```
+
+
+##### Daemon Hang
+
+TODO
+
+In this case, any connections waiting on `CACHE_GET` will hang indefinitely
+unless the client application cleans them up. We should have a kind of BPF timer
+that terminates them (and/or kills the daemon).
 
 #### Examples
 
@@ -1350,7 +1571,7 @@ Client: recv(fd=100, buf, nbuf, MSG_NOWAIT) // read loop
 # the query state machine.
 
 DPipe *dp = &bncl_dpipes[0xfdd];
-if (dp->status != DPipe::Busy) {
+if (dp->state != DPipe::Busy) {
     release_dpipe();
     restart_query();
 } else {
@@ -1358,7 +1579,7 @@ if (dp->status != DPipe::Busy) {
 }
 
 # finally the client 
-Client: setsockopt(fd=100, SOL_BNCL, BNCL_CTL_UNSPLICE, dpipe=0xfdd);
+Client: setsockopt(fd=100, SOL_BNCL, SO_BNCL_UNSPLICE, dpipe=0xfdd);
 ```
 
 ##### Server/Daemon Crash
@@ -1384,7 +1605,7 @@ Kernel: monitor_daemon_close(sk) {
     // bncl_dpipes is part of global BPF memory
     DPipe *dp = &bncl_dpipes[daemon_dpinfo.dpipe_id];
     
-    old = atomic_compare_and_swap(&dp->status, DPipe::Busy, DPipe::ReapDaemon);
+    old = atomic_compare_and_swap(&dp->state, DPipe::Busy, DPipe::ReapDaemon);
     if (old == DPipe::Busy) {
         // submit into the queue
         bpf_ringbuf_output(&bncl_reapq_daemon, msg={dpipe_id=daemon_dpinfo.dpipe_id});
@@ -1417,7 +1638,7 @@ Client: poll(...) = POLLIN(fd=100)
 Client: {
     DPipe *dp = getDPipe(fd);
     if (dp->state == DPipe::ReapDaemon) {
-        setsockopt(fd=100, SOL_BNCL, BNCL_CTL_UNSPLICE, key=dpipe_id);
+        setsockopt(fd=100, SOL_BNCL, SO_BNCL_UNSPLICE, key=dpipe_id);
         // This unsplices the socket immediately (at least in effect, by
         // allowing normal traffic to resume
     }
@@ -1436,8 +1657,8 @@ Server: send(dpipe=0xfdd, {rows=xxxxx})
 
 [** BOOM ** CLIENT CRASH **]
 
-Kernel: fentry/inet_release is called, which calls into bncl_close_agent_sock()
-    which scans the skinfo and then does the UNSPLICE command just as the client
+Kernel: cgroup/sock_release is called, which calls into bncl_close_agent_sock()
+    which scans the skinfo and then performs the unsplice just as the client
     would have. The state is set to ReapClient, and the daemon never knows
     the difference.
 ```
@@ -1479,30 +1700,29 @@ available to all components of the Barnacle system, and contains the following:
 - DPipe Array (the actual DPipe object)
 - DPipe Freelist
 - Daemon State (TBD)
+- Agent Registration Blocks + Lease Slots
+- Agent Registration Freelists
+- Allocator state and heap, for variable-sized data such as statement names
+  and values (see [Arena Allocator](arena-allocator.md))
 
 ## Bootstrapping
 
 Here we clarify how an agent connects with the daemon in the first place. As
-specified in the beginning, the agent is *injected* into the client application.
+specified in the beginning, the agent is *loaded via ERTL* into the client
+application.
 
 The outline of bootstrapping uses a push-and-pull model:
 
-1. The daemon pushes the injectable code (the agent) into the client
-2. The agent creates an fd and publishes the fd in a specified memory location
-3. The daemon reads the memory location and connects to the published fd
-
-
+1. PUSH: Daemon loads the agent code (ERTL) into the client
+2. INIT: Agent creates an fd and publishes the fd in a specified memory location
+3. PULL: Daemon reads the memory location and connects to the published fd
 
 ##### Agent structure and initial bootstrap
 
-- **Command**: `CONTROL_HELLO(0x01)`
+- **Command**: `HELLO`
 - **Channel**: Control
 - **Data**:
     - Various BPF file descriptors
-    - Agent ID (only if this cannot be passed with the initial injection function
-      TODO: -- check if we can set the Agent ID at establishment time rather than
-      through this protocol???)
-
 
 ```c++
 struct bncl_ipc_ctrl {
@@ -1515,43 +1735,141 @@ struct bncl_ipc_ctrl {
     int enabled = 1;
 };
 
+// statistics structure
+struct {
+    // number of dpipes in use right now. increment before splice, decrement
+    // after unsplice
+    size_t dpipes_active = 0;
+
+    // number of queries redirected to dpipes
+    size_t query_count = 0;
+} bncl_stats_g;
+
 extern struct bncl_ipc_ctrl bncl_ctrl_g = {{-1,-1}, 1};
 
 #define BNCL_CTRL_SOCK_AGENT 0
 #define BNCL_CTRL_SOCK_DAEMON 1
 
-struct {
-    int agent_id = -1;
-} bncl_agent_info;
 
-struct CtrlSockMgr {
+// set when `obj` is a statement lookup rather than a statement
+#define BNCL_LEASE_F_LOOKUP 0x1
+
+// Used to describe the holding of a statement or statement lookup
+struct bncl_lease {
+    // the leased statement or statement lookup
+    BNCL_ARENA_PTR(void, MainArena) obj;
+    // a single agent can reference the statement more than once if it has
+    // multiple threads executing the same statement.
+    uint32_t refcount;
+    // BNCL_LEASE_F_ flags
+    uint32_t flags;
+};
+
+// collection of all (object) leases owned by this agent.
+// This is part of the registry block in shared memory and assigned to a
+// particular agent.
+struct bncl_lease_table {
+    uint16_t freelist[LEASES_MAX]; // array of free indexes
+    struct bncl_lease leases[LEASES_MAX]; // array of lease structures
+    uint16_t numfree; // for use in freelist
+};
+
+// opaque agent id; how it is generated is implementation-defined. Its
+// properties are only accessed through the BNCL_AGENTID_ macros
+typedef uint32_t bncl_agentid; // **example**
+#define BNCL_AGENTID_INVALID ((bncl_agentid)0)
+#define BNCL_AGENTID_IS_VALID(id) ((id) != BNCL_AGENTID_INVALID)
+
+// C++ wrapper for bncl_agentid
+class AgentID {
+public:
+    AgentID() = default;
+    explicit AgentID(bncl_agentid v) : v(v) {}
+    bool valid() const { return BNCL_AGENTID_IS_VALID(v); }
+    bncl_agentid raw() const { return v; }
+    bool operator==(const AgentID&) const = default;
+private:
+    bncl_agentid v = BNCL_AGENTID_INVALID;
+};
+
+struct bncl_agent_reg {
+    bncl_agentid agentid;
+    struct bncl_lease_table leases;
+};
+
+// this points to shared (arena) memory obtained by custom getsockopt call
+struct bncl_agent_reg *bncl_agent_g = NULL;
+
+class CtrlSockMgr {
+public:
     enum Type {
         Agent = BNCL_CTRL_SOCK_AGENT, Daemon = BNCL_CTRL_SOCK_DAEMON
     };
-    static int agent() { return bncl_ctrl_g[Agent]; }
-    static int daemon() { return bncl_ctrl_g[Daemon]; }
+    static int agent() { return get(Agent); }
+    static int daemon() { return get(Daemon); }
     static void close(Type type) {
-        close(bncl_ctrl_g.sock[type]);
-        bncl_ctrl_g.sock[type] = -1;
+        int& fd = get(type);
+        if (fd != -1) {
+            ::close(fd);
+            fd = -1;
+        }
     }
     
-    int create() {
-        return socketpair(AF_UNIX, SOCK_STREAM, bncl_ctrl_g.sock);
+    static int create() {
+        int rv = ::socketpair(AF_UNIX, SOCK_STREAM, bncl_ctrl_g.sock);
+        if (rv == 0) {
+            // ok: tag the agent socket, required for agent registration
+            getsockopt(CtrlSockMgr::agent(), SOL_BNCL, SO_BNCL_AGENT_PREPSOCK, 0, 0);
+        }
+    }
+    
+    static void reset() {
+        CtrlSockMgr::close(Agent);
+        CtrlSockMgr::close(Daemon);
+    }
+    
+private:
+    static int& get(Type type) {
+        return bncl_ctrl_g.sock[type];
     }
 };
 
-// It is initialized like so:
-void bncl_agent_channel_init(int agent_id) {
-    bncl_agent_info.agent_id = agent_id;
+class AgentRegistration {
+public:
+    static AgentID id() {
+        return AgentID(ptr->agentid);
+    }
+
+    // assigns the global pointer to bncl_agent_g from the arena offset map
+    static int mapPtr(__u64 offset);
+
+    // nullifies the pointer
+    static int reset() {
+        ptr = nullptr;
+    }
+
+    // gets the leases
+    static bncl_lease_table& leases();
     
-    // ....
+    static bool valid() {
+        return ptr != nullptr;
+    }
+
+    typedef bncl_agent_reg* Ptr;
+
+private:
+    static Ptr ptr;
+};
+
+// initialization function
+void bncl_agent_channel_init() {
     if (0 != CtrlSockMgr::create()) {
         assert(0 && "couldn't establish channel!");
     }
-    
+
     // then agent sends the hello command. The command can be sent even before
     // 
-    send(CtrlSockMgr::agent(), buf={HELLO(0x01)};);
+    send(CtrlSockMgr::agent(), buf={HELLO};);
     
     // Note that this function must return if we are invoking this synchronously
     // -- the agent must read the daemon response, but we do this in a different
@@ -1561,13 +1879,13 @@ void bncl_agent_channel_init(int agent_id) {
 
 ```
 
-The control section is injected into the target client application, and then
+The control section is loaded via ERTL into the target client application, and then
 invokes `bncl_agent_channel_init()` which itself creates a pair of
 UNIX sockets and issues the initial HELLO command. It then spawns another
 thread which awaits and reads the server's response.
 
 The Control Section agent keeps one end of the sockets, and the
-injector (daemon) takes a handle from the other end, using pidfd_getfd.
+ERTL side (daemon) takes a handle from the other end, using pidfd_getfd.
 
 > Note, in the actual implementation, agent_channel_init() might be called
 > through a general wrapper function, e.g. agent_init() in case other
@@ -1585,6 +1903,12 @@ void *bncl_hello_reader() {
     
     // extract the fds passed via SCM_RIGHTS (see daemon impl for the format)
     extract_fds_from_msg(msg);
+    
+    // set up the arena pointers
+    map_arena();
+
+    // get the agent registration block
+    Agent::get().ensureAgentRegistration();
     
     // if we don't close this, then the control channel might remain open while
     // the daemon crashes. if the control channel remains open, we end up
@@ -1685,9 +2009,7 @@ void Daemon::negotiateAgent(pid_t agent_pid) {
             break;
         }
     }
-    
-    // At this point, we also set the agent's task storage
-    
+
     // Once we have an FD, we setup the msghdr and cmsghdr to send over
     // the SCM_RIGHTS object alongside other data
     
@@ -1701,7 +2023,6 @@ void Daemon::negotiateAgent(pid_t agent_pid) {
     FDSender resp;
     resp.addFD(BPFMapTypes::Arena, arena_fd);
     resp.addFD(BPFMapTypes::ReconnectQueue, reconn_queue_fd);
-    resp.setAgentId(agent_pid);
     
     // does the encoding and so on.
     sendResp(agent_fd, resp);
@@ -1713,6 +2034,9 @@ void Daemon::negotiateAgent(pid_t agent_pid) {
 #define BNCL_AGENT_SOCKPAIR_SYM bncl_ipc_ctrl
 
 void Daemon::attachToClient(pid_t pid) {
+    // initialize the process's entry
+    bncl_proc_agentreg_map[pid] = BNCL_AGENT_REG_PLACEHOLDER;
+
     auto agentBlob = getAgentBlob();
     auto rv = attachAgent(pid,
         agentBlob, // todo: is this a path? fd? blob?
@@ -1736,9 +2060,8 @@ The name of this queue is `bncl_agent_reconn_queue`
 
 ```c++
 struct bncl_agent_reconn_queue_msg {
-    // This is the agent ID as passed during the initial bootstrap phase. It
-    // never changes throguhout the life of the client process.
-    int agent_id;
+    // The agent ID from the agent's registration block (GETREG)
+    bncl_agentid agentid;
 
     // The daemon-end of the socketpair(2) call, used to avoid probing the
     // memory space again
@@ -1757,13 +2080,13 @@ Here are the steps in detail:
 2) Agent places socketpair fds in `bncl_ctrl_g.sock[]`
 3) Agent writes the message to `reconn_queue`, the message contains the
    agent ID and the pipe FD.
-4) Agent writes a `RECONNECT(0x03)` message to its end of the pipe. There is no
+4) Agent writes a `RECONNECT` message to its end of the pipe. There is no
    body to this message. Since this message is small, it is safe to write
    without blocking.
 5) Agent begins listening on the agent-side of the socket pair.
 6) Daemon consumes the queue message, using the message fields as parameters
-   for `pidfd_getfd(msg.agent_id, msg.pipe_fd)`
-7) Daemon responds with a `OK(0x01)` message indicating that the agent is now
+   for `pidfd_getfd(bncl_agentid_pid_map[msg.agentid], msg.pipe_fd)`
+7) Daemon responds with an `OK` status indicating that the agent is now
    reconnected to the control channel. Sockets may be spliced through it once
    again.
 
@@ -1774,18 +2097,35 @@ Here is an example of the reconnection process
 
 ```c++
 
-void Agent::reconnect() {
+// note this is just an example, we have quite a few SOL_BNCL options!
+int bncl_getsockopt(struct bpf_sockopt* ctx) {
+    // validate that level+option is SOL_BNCL + SO_BNCL_RECONNECT
+    bncl_agent_reconn_queue_msg *msg = ctx->optval;
+    bpf_ringbuf_output(&bncl_agent_reconn_queue, msg, sizeof *msg, 0);
+}
+
+bool Agent::reconnect() {
     CtrlSockMgr::close(CtrlSockMgr::Agent);
     CtrlSockMgr::close(CtrlSockMgr::Daemon);
     
+    // calls SO_BNCL_AGENT_PREPSOCK internally
     int rv = CtrlSockMgr::create();
+
     // check RV
-    
+    // this ensures we have an agent ID..
+    if (!ensureAgentRegistration()) {
+        CtrlSockMgr::reset(); // reset the socket so we can retry later
+        return false;
+    }
+
+    // todo: if the agent ID is only used for reconnect AND is only passed via
+    // a kernel wrapper, then do we need to have all the machinery for agent ID
+    // within the agent itself? couldn't this just be done entirely within BPF?
     bncl_agent_reconn_queue_msg msg {
-        bncl_agent_id,
+        AgentRegistration::id(),
         CtrlSockMgr::daemon()
     };
-    bpf_ringbuf_output(&bncl_agent_reconn_queue, &msg, sizeof msg, 0);
+    setsockopt(CtrlSockMgr::agent(), SOL_BNCL, SO_BNCL_RECONNECT, &msg, sizeof msg)
     
     // write the message to our end:
     send(CtrlSockMgr::agent(), {cmd=RECONNECT});
@@ -1796,13 +2136,16 @@ void Agent::reconnect() {
     nr = recv(CtrlSockMgr::agent(), {status=OK});
     CtrlSockMgr::close(CtrlSockMgr::Daemon);
     
-    // once this is done, we have no more work to do on the agent end..
+    // once this is done, we have no more work to do on the agent end...
+    // ...
+    return true;
 }
 ```
 
 ```c++
 void Daemon::handleReconnect(const bncl_agent_reconn_queue_msg& msg) {
-    auto pidfd = pidfd_open(msg.agent_id);
+    auto pid = bncl_agentid_pid_map[msg.agentid];
+    auto pidfd = pidfd_open(pid);
     auto dfd = pidfd_getfd(pidfd, msg.pipe_fd);
     recv(dfd, {....}); // we don't actually care what this message says, for now
     send(dfd, {status=OK}); // respond ok
@@ -1824,84 +2167,156 @@ communication with the daemon.
 In order to solve this, we must treat child processes as independent objects
 receiving their own agent ID, distinct from their parents' agent ID.
 
-When daemon attaches the barnacle on a PID, it sets the agent ID in the
-`BPF_MAP_TYPE_TASK_STORAGE` which is associated with the process.
+However, in order to ensure that random processes cannot simply request agent
+IDs, the various agent registration functions depend on special values that
+exist in `bncl_proc_agentreg_map` for the PID and/or `SK_STORAGE` for the passed
+control socket.
+
+Before the daemon attaches the barnacle on a PID, it sets the agent
+registration offset in `bncl_proc_agentreg_map` for the process's PID to
+`BNCL_AGENT_REG_PLACEHOLDER`.
+
+The agent itself, after creating the control socket, sets a tag in an
+`SK_STORAGE` map (via `SO_BNCL_AGENT_PREPSOCK`).
+This tag will be read from within a forked process as outlined later on.
 
 ```c++
-struct bncl_proc_agentid_info {
-    int dummy;
-};
 
-// this is the task-specific storage associating an agent id with a process
+// this is the per-process storage associating an agent id with a process
+// value: arena offset of the process's bncl_agent_reg
+#define BNCL_AGENT_REG_PLACEHOLDER ((__u64)-1)
+#define BNCL_AGENT_REG_VALID(r) ((r) != 0 && (r) != BNCL_AGENT_REG_PLACEHOLDER)
+
 struct {
-    __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
-    __uint(map_flags, BPF_F_NO_PREALLOC);
-    __type(key, int);
-    __type(value, struct bncl_proc_agentid_info);
-} bncl_proc_agentid_map SEC(".maps");
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, BNCL_BPF_PROC_MAX);
+    __type(key, __u32);
+    __type(value, __u64);
+} bncl_proc_agentreg_map SEC(".maps");
 
 // this map associates the agent id with the PID. This is not exported to
 // the agent, and is used only by kernel functions and by the daemon process.
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 10240);
-    __type(key, __u32); // agentid
+    __uint(max_entries, BNCL_BPF_PROC_MAX);
+    __type(key, bncl_agentid);
     __type(value, __u32);  // global PID
 } bncl_agentid_pid_map SEC(".maps");
+
+// this map associates control sockets with a boolean value indicating whether
+// it's a properly validated control socket.
+struct {
+    __uint(type, BPF_MAP_TYPE_SK_STORAGE);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, int);
+    __type(value, bool);
+} bncl_ctrlsock_tag SEC(".maps");
 ```
 
-Future calls to `fork()` for this process are intercepted (either via a BPF-level
-trace, or via a `pthread_atfork()` handler, TBD).
+Future calls to `fork()` for this process are intercepted via a
+`pthread_atfork()` child handler
 
 The fork handler does the following in the child:
 
-1. Set `bncl_proc_agentid_map[child]` to an empty value (e.g. -1)
-2. Close the sockets in `bncl_ctrl_g.sock[]` and sets them to `-1`
+1. Set `bncl_proc_agentreg_map[child]` to the placeholder value
+   `BNCL_AGENT_REG_PLACEHOLDER`. This is done before the control socket is closed
+2. Close the control socket (this is used by the parent for communication)
+3. Clears any process-local mappings (e.g. `stmt2lease` and others)
+
+```c++
+void Agent::forkedChild() {
+    // reset any locks and leases -- not shown in code
+
+    // tag the current process's entry
+    getsockopt(CtrlSockMgr::agent(), SOL_BNCL, SO_BNCL_AGENT_PREPREG, 0, 0);
+    CtrlSockMgr::reset();
+    AgentRegistration::reset();
+    
+    // we don't reconnect unless requested to, since the child may not need to
+    // perform any DB operations.
+}
+```
 
 Next time the child process tries to get the control socket, it will realize
 it doesn't exist and will try a reconnect, acquiring an agent ID, using the
 following:
 
 ```c++
-// we need this socketpair anyway..
-socketpair(AF_UNIX, SOCK_STREAM, bncl_ctrl_g.sock);
 
-// this generates an agent id for the given process..
-uint32_t agent_id = -1;
-getsockopt(bncl_ctrl_g.sock[0], SOL_BNCL, SO_BNCL_AGENTID, &agent_id);
-bncl_set_agent_id(agent_id);
-```
+bool Agent::ensureControlSocket() {
+    if (CtrlSockMgr::agent() != -1) {
+        return true; // already have the connection..
+    }
+    // this calls ensureAgentRegistration()
+    {
+        // we can't have more than a single thread trying to reconnect..
+        std::lock_guard lg(reconn_lock);
+        if (CtrlSockMgr::agent() == -1) {
+            return reconnect();
+        }
+    }
+    return true;
+}
 
-```c++
-// fexit -- or whatever
-int bncl_getsockopt(struct bpf_sockopt* ctx) {
-    if (ctx->level != SOL_BNCL || ctx->optname != SO_BNCL_AGENTID) {
-        // forward to normal handling
+bool Agent::ensureAgentRegistration() {
+    if (AgentRegistration::valid()) {
+        return true;
     }
-    if (!bncl_proc_agentid_map[self]) {
-        // if there is nothing stored in task storage then this
-        // process is not authorized to get an agentid. we don't know how this
-        // would be called, but we bail here..
+    __u64 offset;
+    int rv = getsockopt(CtrlSockMgr::agent(),SOL_BNCL, SO_BNCL_AGENT_GETREG, offset);
+    if (rv != 0) {
+        return false; // EAGAIN
     }
-    
-    // ignore the socket, generate the agentid
-    if (bncl_proc_agentid_map[self] != -1) {
-        // not a placeholder and not 0
-        return bncl_proc_agentid_map[self];
-    } else {
-        // 
-        agentid = ++bncl_agentid_serial;
-        bncl_proc_agentid_map[self] = agentid;
-        bncl_agentid_pid_map[agentid] = global_pid();
-        // write it in the PID map as well..
-    }
-    *ctx->optval = agentid;
-    return 0;
+
+    // resolves the offset to our arena
+    AgentRegistration::mapPtr(offset);
+    // todo: retry and so on..
+    return true;
 }
 ```
 
-When a process exits, a hook should check if it has task storage, and if it
-does, get its agent id and delete it from the `agentid_pid_map`
+```c++
+// pseudocode for SO_BNCL_AGENT_GETREG
+int getreg(sock* sock, *__u64 offset) {
+    if (! (bncl_proc_agentreg_map[self_pid] && bncl_ctrlsock_tag[sock]) ) {
+        return EPERM;
+    }
+    
+    // find the existing offset
+    __u64 cand = bncl_proc_agentreg_map[self_pid];
+    if (cand == BNCL_AGENT_REG_PLACEHOLDER) {
+        cand = bncl_proc_agentreg_map[self_pid] = bncl_allocate_agent();
+    }
+    *offset = cand;
+    return 0;
+}
+
+
+// pseudocode for SO_BNCL_AGENT_PREPREG
+int prepreg(sock *sock) {
+    if (!bncl_ctrlsock_tag[sock]) {
+        return EPERM;
+    }
+    bncl_proc_agentreg_map[self_pid] = BNCL_AGENT_REG_PLACEHOLDER;
+    return 0;
+}
+
+// pseudocode for SO_BNCL_AGENT_PREPSOCK
+int prepsock(sock *sock) {
+    if (!bncl_proc_agentreg_map[self_pid]) {
+        return EPERM;
+    }
+    bncl_ctrlsock_tag[sock] = true;
+    return 0;
+}
+```
+| Handler    | Requires           | Effect                                          |
+|------------|--------------------|-------------------------------------------------|
+| `PREPREG`  | tagged socket      | sets the placeholder                            |
+| `PREPSOCK` | task storage entry | tags the socket                                 |
+| `GETREG`   | both               | allocates a block if the entry is a placeholder |
+
+When a process exits, see [Client/Agent Crash](#clientagent-crash).
 
 
 #### Agent ID and PID Mapping
@@ -1910,9 +2325,9 @@ does, get its agent id and delete it from the `agentid_pid_map`
 In earlier versions of this document, we said that the agent ID would be the
 global PID as visible from the daemon process, but this is in fact a security
 risk -- as we would be leaking details that the process would normally not know
-about itself. Instead, we use an abstraction, an agent ID, which is a
-monotonically increasing counter, that maps to the daemon-visible process ID
-inside a BPF map that is *not* exported to the agent.
+about itself. Instead, we use an abstraction, an agent ID, a uniquely assigned
+integer that maps to the daemon-visible process ID inside a BPF map that
+is *not* exported to the agent.
 
 
 ## Timeouts and Error Handling
@@ -1959,146 +2374,100 @@ should be monitored for MySQL connections.
 While heuristics are possible, for the time being it is not implemented, and
 the process+port options should be mandatory.
 
-The daemon should **continually** monitor procfs for newly spawned processes, so
-that it can attach to them, if needed. At any given point in time, _all_
-processes that match the expression or parameters should be tracked by the
-daemon. I do not know the ideal way to do this, whether it should be done by
-continually polling procfs, or using some kind of notification mechanism via
-BPF, this is a TODO.
+Steps for monitoring:
 
-## Configuration Options
+There are two forms of monitoring, one is PID based and one is network-based.
+Ultimately, the network-based monitoring needs to yield a PID for attachment.
 
-Barnacle is designed to be zero-config, but it should be configurable and
-tunable in case the defaults are insufficient.
+The specific mechanism for monitoring can be via BPF or Netlink (this is up for
+the implementation to decide). The monitoring code should live in its own
+directory.
 
-The config file format is ini-style, organized into different sections, though
-this can change if we find another format to be more amenable.
-
-#### Interception Options
-
-- **Section**: `[hijack]`
-
-##### `intercept_port`
-
-- Internal name: `BNCL_CFG_INTERCEPT_PORT`
-- Meaning: only intercept sockets connected to this destination port
-- Default: 3306
-
-##### `intercept_host`
-
-- Internal name: `BNCL_CFG_INTERCEPT_HOST`
-- Meaning: only intercept sockets connected to this destination host
-- Default: <none>
-
-##### `intercept_cli_re`
-
-- Internal name: `BNCL_CFG_INTERCEPT_CLI_RE`
-- Meaning: only intercept processes matching this command line. Uses POSIX RE
-- Default: <none> (also, required)
-
-#### Valkey Options
-
-- **Section**: `[valkey]`
-
-These options are required for the cache, and tells the daemon how to connect
-to Valkey
-
-##### `valkey_uri`
-
-- Internal name: `BNCL_CFG_VALKEY_URI`
-- Meaning: `scheme://user:password@host:port` connection string for valkey.
-  `scheme` can either be `valkey` or `valkeys` for plain or TLS connections.
-- Default: `localhost:6379`
-
-##### `valkey_db`
-
-- Internal name: `BNCL_CFG_VALKEY_DBNUM`
-- Meaning: the Valkey database to use (e.g. 0, 1, 2)
-- Default: `0`
+```c++
+class Monitor {
+public:
+    using Callback = std::function<void(pid_t)>;
+    
+    // initialize monitor with given configuration
+    // the callback is invoked when a NEW pid is found matching our
+    // configuration
+    Monitor(MonitorConfig& config, Callback);
+    
+    // stop monitoring a PID, either because the calling code wants to ignore it
+    // or because it's already attached.
+    void excludePid(pid_t);
+    
+private:
+    std::set<pid_t> m_excluded; // ignore from these PIDs
+    void doMonitor(); // actually runs the monitoring loop..
+    void handleEvent(MonitorEvent&);
+    Callback m_callback;
+    MonitorConfig& m_config;
+    
+    enum ActionType {
+        AlwaysAdd,
+        AlwaysExclude,
+        NoDecision
+    };
+};
 
 
-#### Connection Tracking Options
+void Monitor::handleEvent(MonitorEvent& event) {
+    switch (event.type()) {
+        case PROCESS_SPAWN: {
+            // if the pid is an always-add PID then invoke the event
+            ActionType atype = parseCommandline(event.commandline());
+            if (atype == ActionType::AlwaysAdd) {
+                m_callback(event.pid());
+                excludePid(event.pid());
+            } else if (atype == ActionType::AlwaysExclude) {
+                // if the process is in the exclude list, 
+                excludePid(event.pid());
+            }
+            // otherwise ignore
+            break;
+        }
+        case PROCESS_DEATH: {
+            // remove from the exclude, because the PID will be recycled in the
+            // future
+            m_excluded.erase(event.pid());
+            break;
+        }
+        case SOCKET_ESTABLISHED: {
+            if (m_excluded.contains(event.pid())) {
+                break; // already excluded
+            }
+            if (canTrace(event.hostPort())) {
+                excludePid(event.pid());
+                m_callback(event.pid());
+            }
+            // we don't exclude the socket here..
+            break;
+        }
+    }
+}
+```
 
-- **Section**: `[connections]`
+##### PID Monitoring:
 
-These options control how Barnacle traces and interprets connections between
-the client and origin server. These options can be tuned to improve performance
-or fix bugs.
+1. BPF `sched_process_exec` does basic pre-filtering on processes
+2. BPF function submits this to userspace queue
+3. Depending on settings, barnacle attaches to this process
 
-The default setting employs heuristics to figure out the 'right' mode, but these
-heuristics require analyzing a small amount of traffic flowing between Client
-and Origin Server. That small traffic may contain queries that could have
-otherwise been cached.
+##### Socket Monitoring:
 
-##### `no_txns`
+In socket monitoring, we analyze either existing or established outgoing
+connections that match the host/port options, and then inspect their PIDs
+(and ultimately their command line). Either:
 
-- Internal name: `BNCL_CFG_NO_TXNS`
-- Meaning: application never issues transactions, so don't track them
-- Default: `false`
-
-By default we assume that transactions are performed and don't get items from
-cache unless we are certain (via a protocol message) that no transactions
-are being performed. Often times this means needing to track the reply from
-the server, costing an extra query that could have gone through the cache.
-
-##### `trans_proto`
-
-- Internal name: `BNCL_CFG_TRANS_PROTO`
-- Meaning: What transport protocol is used between client and origin server.
-  Possible values are:
-  - `tls`: SSL/TLS is always used, no need to analyze plain `send` or `recv`
-  - `plain`: plain/clear (i.e. non-TLS) is always used, no need to override
-    `SSL_*`: functions
-  - `auto`: Automatically detect the type of transport being used
-- Default: `auto`. You can change the value in order to save some network bytes
-
-
-##### `track_new`
-
-- Internal name: `BNCL_CFG_TRACK_NEW`
-- Meaning: Only track new connections from their point of `connect(2)`. Don't
-    analyze untracked connections from their `send` or `recv` calls unless 
-    they had previously been tagged and assigned their relevant `SK_STORAGE`
-    structures at connection.
-- Default: `false`. Connections are tracked greedily by default.
-
-
-#### Resource Usage Options
-
-- **Section**: `[resources]`
-
-##### `dpipes_max`
-
-- Internal Name: `BNCL_CFG_DPIPE_MAX`
-- Meaning: Maximum number of DPipes allocated. This limits the number of
-  simultaneous queries that can go to the cache
-- Default: TBD
-
-##### `dpipe_splice_timeout`
-
-- Internal Name: `BNCL_CFG_DPIPE_SPLICE_TMO`
-- Meaning: How long to wait on the control socket for a splice request before
-  giving up
-- Default: 100ms
-
-##### `dpipe_cache_get_timeout`
-
-- Internal Name: `BNCL_CFG_DPIPE_CACHE_GET_TMO`
-- Meaning: How long to wait for Barnacle to retrieve the rows from the cache
-- Default: 1s
-
-##### `cache_readthru_timeout`
-
-- Internal Name: `BNCL_CFG_CACHE_READTHRU_TMO`
-- Meaning: How long to wait for the elected cache read-thru agent to return
-  with rows before electing another reader.
-- Default: `dpipe_cache_get_timeout * 2`
-
+- The process should be attached to
+- The process is already attached
+- The process is specifically excluded for attachment
 
 ## `LD_PRELOAD` and Filesystem Mode
 
 While the more flexible deployment mode of Barnacle is simply to attach an agent
-to a client process via `ptrace` and binary injection, this requires the ability
+to a client process via `ptrace` and external runtime loading (ERTL), this requires the ability
 to rewrite the binary in memory at runtime. Though this is perfectly safe and
 the rewrites are visible within the codebase, it may not be acceptable to some
 deployments, and may at times conflict with other tools that perform their own
@@ -2123,7 +2492,7 @@ listens on it.
 This section describes the tools used to deploy and manage barnacle:
 
 - `bncld` is the server/daemon process
-- `bncl_watchdog` is a lightweight watchdog process that restarts `bncdl` 
+- `bncl_watchdog` is a lightweight watchdog process that restarts `bncld` 
 - `bncl_agent.so` is the barnacle agent
 - `barnacle` is the front-end and controller
 - `bncl.conf` is the config file
@@ -2135,14 +2504,13 @@ can be implemented in Python, though maybe we should write this in a language
 like Golang (so it actually compiles?).
 
 It communicates with `bncld` using an admin protocol, which is not the same
-as the control protocol that exists between agent and server.
+as the control protocol that exists between agent and server. The LLM can
+implement the admin protocol and choose a sane default location for the socket.
 
 The admin protocol is over an admin socket -- this admin socket being either
-Unix or TCP (i.e. local or remote). TODO: figure out an ideal default location
-for such a control socket.
+Unix or TCP (i.e. local or remote).
 
 ##### `up`
-
 Start the server. Has no effect if the server is already started.
 
 Options:
@@ -2179,77 +2547,33 @@ Deactivates agent for all running processes, or for a specific process. This
 works by modifying the `enabled` field in the per-agent configuration for all
 active agents.
 
+Options:
 
+- `--wait` wait until the agent is indeed detached from all clients. We can
+  test this by waiting for the DPipe free list to be full. If no DPipes are in
+  use then it means no agents are waiting. If detaching from a specific client,
+  we can poll until that agent's DPipe count is 0
 
-V. Memory/Process Model
+##### `status`
 
-All structures I've outlined here so far are universal to all processes. This can be
-accomplished using BPF arenas and other BPF types that are mapped using BPF arenas.
+Daemon state, the attached agents (pid, host name, command line) and the
+statements with their cache state.
 
-One thing that remains to be determined is synchronization models, but simple atomic
-counters + spinlocks should be sufficient here, since there is no real heavy
-processing or blocking.
+##### `config`
 
-~~~~~~
-Configuration options:
+Prints the config file and the statement file the daemon reads, as they are on
+disk.
 
-OPT_NO_TXNS:
-    assume there are no transactions
+##### `stmt add <name> <query>`
 
-OPT_TRACK_NEW:
-    only track new connections (seen via connect()), don't try to monitor/diagnose existing connections
-    this simplifies the logic somewhat, at the expense of having little effect if the client was recently
-    attached.
+Adds a statement to the statement file and reloads. Fails if a statement called
+`name` exists.
 
-~~~~~~
+##### `stmt rm <name>`
 
-Possible scenarios/flows. We will assume OPT_TRACK_NEW here.
+Removes the named statement from the statement file and reloads.
 
-kprobe on connect(2)
-see if the socket connects to a port of interest; if so, mark it, and if not, mark it as irrelevant
-we don't do anything until protocol etc is negotiated. We also trace SSL_connect and/or SSL_send.
-If those calls are in the call stack, we mark the socket as SSL, but only check the call stack
-as long as the connection type is unknown
+##### `stmt clear-children [name]`
 
-TODO: Most efficient way to tag/mark a socket in userspace?
-
-query request/response is normal; we only monitor the query response to see if a txn is active or not.
-if there is no txn flag in the response, we can know definitively that there is no txn active locally.
-
-we don't need to buffer the entire response.. just maintain state so we can parse the stream.
-
-When we encounter a request that DOES match our criteria, we must:
-
-1) save the request query text itself (in userspace)
-2) grab an available agent_pipe, remove it from the free list, assign the connection,
-   and so on.
-
-3) wakeup_daemon(key) is called.. see above for possible implementations.
-
-now, on the CLIENT:
-
-    - mark the socket's state (on the client end) as communicating with the agent.
-     while in this mode, the bpf program does not reroute up the stack, but waits
-     for a response from the userspace daemon. During this point, we also must
-     capture raw recv/read events, EVEN if ssl is active
-
-    - set up a timer in the client, to protect against malfunctioning agent.. if
-     the agent is not responsive within a certain time frame (let's say 100ms)
-     then we simply release the dpipe handle, and relay the original
-     request buffer to the server, and continue as if nothing ever happened. In order
-     for the timer to work, we probably need to do some kind of garbage collection
-
-    - await the status code from DAEMON (see daemon flow for details)
-
-on the DAEMON:
-
-    - read the key from ch_assign; look at the internal statement structure and
-      determine caching state.
-
-    - there are three possible states, indicated by status codes:
-        - 0xff: CACHE ERROR. For some reason, the cache is unreachable; this statement or this server
-                should be ignored for OPT_ERROR_TTL time and the response should flow as normal
-        - 0x01: OK. The local cache has the data; the exact number of bytes will follow,
-                after which the socket should be unmapped.
-
-        In the interest of simplicity, the response is 4 bytes, followed by whatever payload, etc
+Clears all instantiated queries from the specified named query. Without any
+argument, clears _all_ queries.

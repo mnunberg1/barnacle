@@ -1,0 +1,41 @@
+# The statements of sysbench's "broad" workload (sysbench/broad.lua), as it
+# sends them. Add them one at a time from the Barnacle page in PMM, or with
+# `barnacle stmt add <name> <query>`. sb-part and sb-band-top are templates:
+# their `?` is one of 10 partitions and one of 8 bands.
+
+---
+statement:
+  name: sb-bands
+  query: SELECT k DIV 50000 AS band, COUNT(*) AS n, AVG(LENGTH(pad)) AS pad_len FROM sbtest1 GROUP BY band ORDER BY band
+---
+statement:
+  name: sb-join-bands
+  query: SELECT a.k DIV 50000 AS band, COUNT(*) AS n, SUM(b.k) AS total FROM sbtest1 a JOIN sbtest3 b ON b.id = a.k GROUP BY band ORDER BY band
+---
+statement:
+  name: sb-distinct-k
+  query: SELECT COUNT(DISTINCT k) AS distinct_k FROM sbtest4
+---
+statement:
+  name: sb-join-parts
+  query: SELECT a.id DIV 100000 AS part, MAX(a.k) AS max_k, MIN(b.k) AS min_k FROM sbtest2 a JOIN sbtest4 b ON b.id = a.id GROUP BY part ORDER BY part
+---
+statement:
+  name: sb-part
+  query: SELECT COUNT(*) AS n, AVG(k) AS avg_k, MAX(c) AS max_c FROM sbtest3 WHERE id DIV 100000 = ?
+---
+statement:
+  name: sb-stats
+  query: SELECT COUNT(*) AS n, AVG(k) AS avg_k, STDDEV(k) AS sd_k, MIN(k) AS min_k, MAX(k) AS max_k FROM sbtest3
+---
+statement:
+  name: sb-digits
+  query: SELECT LEFT(c, 1) AS digit, COUNT(*) AS n, AVG(k) AS avg_k FROM sbtest4 GROUP BY digit ORDER BY digit
+---
+statement:
+  name: sb-band-peers
+  query: SELECT a.k DIV 100000 AS band, COUNT(DISTINCT a.k) AS keys_n, AVG(b.k) AS avg_peer FROM sbtest2 a JOIN sbtest1 b ON b.id = a.id GROUP BY band ORDER BY band
+---
+statement:
+  name: sb-band-top
+  query: SELECT id, k FROM sbtest2 WHERE k DIV 100000 = ? ORDER BY k DESC, id LIMIT 10

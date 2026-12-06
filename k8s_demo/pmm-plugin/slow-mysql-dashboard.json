@@ -1,0 +1,37 @@
+{
+  "dashboard": {
+    "uid": "barnacle-slow-mysql",
+    "title": "Slow MySQL queries \u2192 Barnacle",
+    "tags": [
+      "barnacle",
+      "mysql"
+    ],
+    "editable": false,
+    "refresh": "10s",
+    "time": {
+      "from": "now-15m",
+      "to": "now"
+    },
+    "panels": [
+      {
+        "id": 1,
+        "type": "barnacle-panel",
+        "title": "Slowest MySQL statements (Query Analytics)",
+        "options": {
+          "view": "slowqueries",
+          "show": "all"
+        },
+        "gridPos": {
+          "x": 0,
+          "y": 0,
+          "w": 24,
+          "h": 24
+        }
+      }
+    ],
+    "templating": {
+      "list": []
+    }
+  },
+  "overwrite": true
+}

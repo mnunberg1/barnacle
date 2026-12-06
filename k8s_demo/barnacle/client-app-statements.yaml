@@ -1,0 +1,211 @@
+# The client app's slow statements, as Django sends them (copied from
+# MySQL's general log). Add them one at a time from the Barnacle page in PMM,
+# or with `barnacle stmt add <name> <query>`. A `?` makes a template, with one
+# cache entry per value.
+
+---
+statement:
+  # /reports/leaderboard/ (bad ORM queries)
+  name: breed-leaderboard
+  query: >
+    SELECT `shop_breed`.`id`, `shop_breed`.`slug`, `shop_breed`.`name`, `shop_breed`.`origin`,
+    `shop_breed`.`purpose`, `shop_breed`.`description`, `shop_breed`.`base_price`, `shop_breed`.`color`,
+    COUNT(DISTINCT `shop_goat`.`id`) AS `goats_n`, COUNT(DISTINCT `shop_review`.`id`) AS `reviews_n`,
+    AVG(`shop_review`.`rating`) AS `rating`, MAX(`shop_goat`.`price`) AS `top_price`
+    FROM `shop_breed` INNER JOIN `shop_review` ON (`shop_breed`.`id` = `shop_review`.`breed_id`)
+    LEFT OUTER JOIN `shop_goat` ON (`shop_breed`.`id` = `shop_goat`.`breed_id`)
+    WHERE (`shop_breed`.`purpose` = 'dairy' AND `shop_review`.`created` >= '2025-12-01 00:00:00')
+    GROUP BY `shop_breed`.`id` ORDER BY 11 DESC
+---
+statement:
+  # /reports/traders/ (bad ORM queries)
+  name: top-traders
+  query: >
+    SELECT `auth_user`.`id`, `auth_user`.`password`, `auth_user`.`last_login`, `auth_user`.`is_superuser`,
+    `auth_user`.`username`, `auth_user`.`first_name`, `auth_user`.`last_name`, `auth_user`.`email`,
+    `auth_user`.`is_staff`, `auth_user`.`is_active`, `auth_user`.`date_joined`,
+    COUNT(DISTINCT `shop_transfer`.`id`) AS `sales`, COUNT(DISTINCT T3.`id`) AS `buys`,
+    SUM(`shop_transfer`.`price`) AS `revenue`, MAX(T3.`created`) AS `last_buy`,
+    `shop_profile`.`id`, `shop_profile`.`user_id`, `shop_profile`.`display_name`, `shop_profile`.`avatar`,
+    `shop_profile`.`breed_id`, `shop_profile`.`location_id`, `shop_profile`.`bio`
+    FROM `auth_user` LEFT OUTER JOIN `shop_transfer` ON (`auth_user`.`id` = `shop_transfer`.`from_user_id`)
+    LEFT OUTER JOIN `shop_transfer` T3 ON (`auth_user`.`id` = T3.`to_user_id`)
+    LEFT OUTER JOIN `shop_profile` ON (`auth_user`.`id` = `shop_profile`.`user_id`)
+    GROUP BY `auth_user`.`id`, `shop_profile`.`id` ORDER BY 14 DESC LIMIT 25
+---
+statement:
+  # /search/?q=... (bad ORM queries), one entry per search
+  name: goat-search
+  query: >
+    SELECT `shop_goat`.`id`, `shop_goat`.`tag`, `shop_goat`.`name`, `shop_goat`.`breed_id`, `shop_goat`.`sex`,
+    `shop_goat`.`birth_date`, `shop_goat`.`color`, `shop_goat`.`weight_kg`, `shop_goat`.`origin`,
+    `shop_goat`.`location_id`, `shop_goat`.`owner_id`, `shop_goat`.`for_sale`, `shop_goat`.`price`,
+    `shop_goat`.`description`, `shop_breed`.`id`, `shop_breed`.`slug`, `shop_breed`.`name`, `shop_breed`.`origin`,
+    `shop_breed`.`purpose`, `shop_breed`.`description`, `shop_breed`.`base_price`, `shop_breed`.`color`,
+    `shop_location`.`id`, `shop_location`.`name`, `shop_location`.`region`, `shop_location`.`lat`,
+    `shop_location`.`lon`, `shop_location`.`distance_km`
+    FROM `shop_goat` INNER JOIN `shop_breed` ON (`shop_goat`.`breed_id` = `shop_breed`.`id`)
+    INNER JOIN `shop_location` ON (`shop_goat`.`location_id` = `shop_location`.`id`)
+    WHERE REGEXP_LIKE(`shop_goat`.`description`, ?, 'i') ORDER BY `shop_goat`.`price` ASC LIMIT 48
+---
+statement:
+  # home page and catalogue: goats for sale, the statement the rewriter rule slows (query rewriter)
+  name: goats-for-sale
+  query: SELECT COUNT(*) AS `__count` FROM `shop_goat` WHERE `shop_goat`.`for_sale` = 1
+---
+statement:
+  # /breeds/<slug>/ latest reviews, stalled by the shop_review lock (table locking), one entry per breed
+  name: breed-reviews
+  query: >
+    SELECT `shop_review`.`id`, `shop_review`.`breed_id`, `shop_review`.`user_id`, `shop_review`.`rating`,
+    `shop_review`.`body`, `shop_review`.`created`, `auth_user`.`id`, `auth_user`.`password`,
+    `auth_user`.`last_login`, `auth_user`.`is_superuser`, `auth_user`.`username`, `auth_user`.`first_name`,
+    `auth_user`.`last_name`, `auth_user`.`email`, `auth_user`.`is_staff`, `auth_user`.`is_active`,
+    `auth_user`.`date_joined`, `shop_profile`.`id`, `shop_profile`.`user_id`, `shop_profile`.`display_name`,
+    `shop_profile`.`avatar`, `shop_profile`.`breed_id`, `shop_profile`.`location_id`, `shop_profile`.`bio`
+    FROM `shop_review` INNER JOIN `auth_user` ON (`shop_review`.`user_id` = `auth_user`.`id`)
+    LEFT OUTER JOIN `shop_profile` ON (`auth_user`.`id` = `shop_profile`.`user_id`)
+    WHERE `shop_review`.`breed_id` = ? ORDER BY `shop_review`.`created` DESC LIMIT 5
+---
+statement:
+  # /reports/breeds/<slug>/ (bad ORM queries), one entry per breed
+  name: breed-market
+  query: >
+    SELECT `shop_breed`.`id`, `shop_breed`.`slug`, `shop_breed`.`name`, `shop_breed`.`origin`,
+    `shop_breed`.`purpose`, `shop_breed`.`description`, `shop_breed`.`base_price`, `shop_breed`.`color`,
+    COUNT(DISTINCT `shop_goat`.`id`) AS `goats_n`, COUNT(DISTINCT `shop_review`.`id`) AS `reviews_n`,
+    AVG(`shop_review`.`rating`) AS `rating`, AVG(`shop_goat`.`price`) AS `avg_price`, MIN(`shop_goat`.`price`) AS
+    `min_price`, MAX(`shop_goat`.`price`) AS `max_price` FROM `shop_breed` LEFT OUTER JOIN `shop_goat` ON
+    (`shop_breed`.`id` = `shop_goat`.`breed_id`) LEFT OUTER JOIN `shop_review` ON (`shop_breed`.`id` =
+    `shop_review`.`breed_id`) WHERE `shop_breed`.`slug` = ? GROUP BY `shop_breed`.`id` ORDER BY NULL LIMIT 21
+---
+statement:
+  # /reports/purpose/<purpose>/ (bad ORM queries), one entry per purpose
+  name: purpose-leaderboard
+  query: >
+    SELECT `shop_breed`.`id`, `shop_breed`.`slug`, `shop_breed`.`name`, `shop_breed`.`origin`,
+    `shop_breed`.`purpose`, `shop_breed`.`description`, `shop_breed`.`base_price`, `shop_breed`.`color`,
+    COUNT(DISTINCT `shop_goat`.`id`) AS `goats_n`, COUNT(DISTINCT `shop_review`.`id`) AS `reviews_n`,
+    AVG(`shop_review`.`rating`) AS `rating`, MIN(`shop_goat`.`price`) AS `low_price`, MAX(`shop_goat`.`price`) AS
+    `top_price` FROM `shop_breed` INNER JOIN `shop_review` ON (`shop_breed`.`id` = `shop_review`.`breed_id`) LEFT
+    OUTER JOIN `shop_goat` ON (`shop_breed`.`id` = `shop_goat`.`breed_id`) WHERE (`shop_breed`.`purpose` = ? AND
+    `shop_review`.`created` >= '2025-12-01 00:00:00') GROUP BY `shop_breed`.`id` ORDER BY 11 DESC
+---
+statement:
+  # /reports/regions/
+  name: region-stats
+  query: >
+    SELECT `shop_location`.`region` AS `region`, COUNT(DISTINCT `shop_location`.`id`) AS `towns`, COUNT(DISTINCT
+    `shop_goat`.`id`) AS `goats_n`, COUNT(DISTINCT `shop_offer`.`id`) AS `offers_n`, AVG(`shop_offer`.`amount`) AS
+    `avg_offer`, COUNT(DISTINCT `shop_transfer`.`id`) AS `sold_n`, AVG(`shop_transfer`.`price`) AS `avg_sale` FROM
+    `shop_location` LEFT OUTER JOIN `shop_goat` ON (`shop_location`.`id` = `shop_goat`.`location_id`) LEFT OUTER
+    JOIN `shop_offer` ON (`shop_goat`.`id` = `shop_offer`.`goat_id`) LEFT OUTER JOIN `shop_transfer` ON
+    (`shop_goat`.`id` = `shop_transfer`.`goat_id`) GROUP BY 1 ORDER BY 1 ASC
+---
+statement:
+  # /reports/origins/
+  name: origin-stats
+  query: >
+    SELECT `shop_goat`.`origin` AS `origin`, COUNT(DISTINCT `shop_goat`.`id`) AS `goats_n`, COUNT(DISTINCT
+    `shop_goat`.`breed_id`) AS `breeds_n`, COUNT(DISTINCT `shop_offer`.`id`) AS `offers_n`,
+    AVG(`shop_goat`.`price`) AS `avg_price`, COUNT(DISTINCT `shop_transfer`.`id`) AS `sold_n` FROM `shop_goat`
+    LEFT OUTER JOIN `shop_offer` ON (`shop_goat`.`id` = `shop_offer`.`goat_id`) LEFT OUTER JOIN `shop_transfer` ON
+    (`shop_goat`.`id` = `shop_transfer`.`goat_id`) GROUP BY 1 ORDER BY 2 DESC
+---
+statement:
+  # /reports/ratings/
+  name: rating-counts
+  query: >
+    SELECT `shop_breed`.`name` AS `breed__name`, `shop_review`.`rating` AS `rating`, COUNT(`shop_review`.`id`) AS
+    `n` FROM `shop_review` INNER JOIN `shop_breed` ON (`shop_review`.`breed_id` = `shop_breed`.`id`) GROUP BY 1, 2
+    ORDER BY 1 ASC, 2 ASC
+---
+statement:
+  # /reports/prices/
+  name: asking-prices
+  query: >
+    SELECT `shop_breed`.`name` AS `breed__name`, COUNT(`shop_goat`.`id`) AS `n`, MIN(`shop_goat`.`price`) AS `lo`,
+    AVG(`shop_goat`.`price`) AS `avg`, MAX(`shop_goat`.`price`) AS `hi`, AVG(`shop_goat`.`weight_kg`) AS `weight`
+    FROM `shop_goat` INNER JOIN `shop_breed` ON (`shop_goat`.`breed_id` = `shop_breed`.`id`) WHERE
+    `shop_goat`.`for_sale` = 1 GROUP BY 1 ORDER BY 4 DESC
+---
+statement:
+  # every page that shows a goat or a keeper's breed: one lookup per row (N+1), about half of all queries
+  name: breed-by-id
+  query: >
+    SELECT `shop_breed`.`id`, `shop_breed`.`slug`, `shop_breed`.`name`, `shop_breed`.`origin`,
+    `shop_breed`.`purpose`, `shop_breed`.`description`, `shop_breed`.`base_price`, `shop_breed`.`color`
+    FROM `shop_breed` WHERE `shop_breed`.`id` = ? LIMIT 21
+---
+statement:
+  # every page that shows a goat's town: one lookup per row (N+1)
+  name: location-by-id
+  query: >
+    SELECT `shop_location`.`id`, `shop_location`.`name`, `shop_location`.`region`, `shop_location`.`lat`,
+    `shop_location`.`lon`, `shop_location`.`distance_km` FROM `shop_location` WHERE `shop_location`.`id` = ? LIMIT 21
+---
+statement:
+  # home, catalogue, breeds and reports: the breed menu
+  name: breed-list
+  query: >
+    SELECT `shop_breed`.`id`, `shop_breed`.`slug`, `shop_breed`.`name`, `shop_breed`.`origin`,
+    `shop_breed`.`purpose`, `shop_breed`.`description`, `shop_breed`.`base_price`, `shop_breed`.`color`
+    FROM `shop_breed` ORDER BY `shop_breed`.`name` ASC
+---
+statement:
+  # /breeds/<slug>/ and /reports/breeds/<slug>/: the breed, one entry per breed
+  name: breed-by-slug
+  query: >
+    SELECT `shop_breed`.`id`, `shop_breed`.`slug`, `shop_breed`.`name`, `shop_breed`.`origin`,
+    `shop_breed`.`purpose`, `shop_breed`.`description`, `shop_breed`.`base_price`, `shop_breed`.`color`
+    FROM `shop_breed` WHERE `shop_breed`.`slug` = ? LIMIT 21
+---
+statement:
+  # /breeds/<slug>/: cheapest goats for sale, one entry per breed
+  name: breed-goats
+  query: >
+    SELECT `shop_goat`.`id`, `shop_goat`.`tag`, `shop_goat`.`name`, `shop_goat`.`breed_id`, `shop_goat`.`sex`,
+    `shop_goat`.`birth_date`, `shop_goat`.`color`, `shop_goat`.`weight_kg`, `shop_goat`.`origin`,
+    `shop_goat`.`location_id`, `shop_goat`.`owner_id`, `shop_goat`.`for_sale`, `shop_goat`.`price`,
+    `shop_goat`.`description`, `shop_location`.`id`, `shop_location`.`name`, `shop_location`.`region`,
+    `shop_location`.`lat`, `shop_location`.`lon`, `shop_location`.`distance_km`
+    FROM `shop_goat` INNER JOIN `shop_location` ON (`shop_goat`.`location_id` = `shop_location`.`id`)
+    WHERE (`shop_goat`.`breed_id` = ? AND `shop_goat`.`for_sale` = 1) ORDER BY `shop_goat`.`price` ASC LIMIT 8
+---
+statement:
+  # /breeds/<slug>/: keepers who identify with the breed, one entry per breed
+  name: breed-fans
+  query: SELECT COUNT(*) AS `__count` FROM `shop_profile` WHERE `shop_profile`.`breed_id` = ?
+---
+statement:
+  # home page: newest goats for sale
+  name: featured-goats
+  query: >
+    SELECT `shop_goat`.`id`, `shop_goat`.`tag`, `shop_goat`.`name`, `shop_goat`.`breed_id`, `shop_goat`.`sex`,
+    `shop_goat`.`birth_date`, `shop_goat`.`color`, `shop_goat`.`weight_kg`, `shop_goat`.`origin`,
+    `shop_goat`.`location_id`, `shop_goat`.`owner_id`, `shop_goat`.`for_sale`, `shop_goat`.`price`,
+    `shop_goat`.`description`, `shop_breed`.`id`, `shop_breed`.`slug`, `shop_breed`.`name`, `shop_breed`.`origin`,
+    `shop_breed`.`purpose`, `shop_breed`.`description`, `shop_breed`.`base_price`, `shop_breed`.`color`,
+    `shop_location`.`id`, `shop_location`.`name`, `shop_location`.`region`, `shop_location`.`lat`,
+    `shop_location`.`lon`, `shop_location`.`distance_km`
+    FROM `shop_goat` INNER JOIN `shop_breed` ON (`shop_goat`.`breed_id` = `shop_breed`.`id`)
+    INNER JOIN `shop_location` ON (`shop_goat`.`location_id` = `shop_location`.`id`)
+    WHERE `shop_goat`.`for_sale` = 1 ORDER BY `shop_goat`.`id` DESC LIMIT 8
+---
+statement:
+  # home page: number of keepers
+  name: keeper-count
+  query: SELECT COUNT(*) AS `__count` FROM `auth_user`
+---
+statement:
+  # catalogue: the filter's choice of countries
+  name: goat-origins
+  query: SELECT DISTINCT `shop_goat`.`origin` AS `origin` FROM `shop_goat`
+---
+statement:
+  # catalogue: the paginator's count, one entry per breed and distance
+  name: catalogue-count
+  query: >
+    SELECT COUNT(*) AS `__count` FROM `shop_goat` INNER JOIN `shop_breed` ON (`shop_goat`.`breed_id` = `shop_breed`.`id`)
+    INNER JOIN `shop_location` ON (`shop_goat`.`location_id` = `shop_location`.`id`)
+    WHERE (`shop_goat`.`for_sale` = 1 AND `shop_breed`.`slug` = ? AND `shop_location`.`distance_km` <= ?)

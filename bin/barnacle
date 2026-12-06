@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""barnacle - front end for the Barnacle query cache.
+
+    barnacle up [--monitor=on|off]   start the daemon
+    barnacle down                    stop it
+    barnacle reload                  re-read the config and statement list
+    barnacle monitor on|off          attach to new matching processes or not
+    barnacle attach [pid]            attach to one pid, or scan once
+    barnacle detach [pid]            stop intercepting in one or all agents
+    barnacle enable [pid]            undo detach
+    barnacle status                  daemon, agents and statements
+    barnacle procs                   processes the monitor matches, and their state
+    barnacle cli add|rm RULE         add or remove an intercept_cli rule and reload
+    barnacle port add|rm PORT        add or remove an intercept_port and reload
+    barnacle config                  the config and statement files the daemon reads
+    barnacle stmt add NAME QUERY     add a statement to the statement file and reload
+    barnacle stmt rm NAME            remove a statement from the statement file and reload
+"""
+
+import argparse
+import os
+import socket
+import subprocess
+import sys
+import time
+
+RUN_DIR = "/run/barnacle"
+ADMIN_SOCK = RUN_DIR + "/admin.sock"
+LOG = RUN_DIR + "/daemon.log"
+
+
+def admin(line, timeout=30.0):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(ADMIN_SOCK)
+    s.sendall((line + "\n").encode())
+    out = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        out += chunk
+    s.close()
+    return out.decode(errors="replace")
+
+
+def running():
+    try:
+        admin("status", timeout=2.0)
+        return True
+    except OSError:
+        return False
+
+
+def daemon_path():
+    here = os.path.dirname(os.path.realpath(__file__))
+    return os.path.join(here, "bncl-daemon")
+
+
+def cmd_up(args):
+    if running():
+        print("already running")
+        return 0
+    os.makedirs(RUN_DIR, exist_ok=True)
+    argv = [daemon_path(), "-c", args.config, "--monitor=" + args.monitor]
+    with open(LOG, "ab") as log:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True)
+    for _ in range(150):
+        if running():
+            print("started (log: %s)" % LOG)
+            return 0
+        time.sleep(0.1)
+    print("daemon did not come up; see %s" % LOG, file=sys.stderr)
+    return 1
+
+
+def cmd_down(args):
+    if not running():
+        print("not running")
+        return 0
+    print(admin("down"), end="")
+    for _ in range(100):
+        if not os.path.exists(ADMIN_SOCK):
+            return 0
+        time.sleep(0.1)
+    return 0
+
+
+def simple(cmd):
+    def run(args):
+        line = cmd
+        arg = getattr(args, "arg", None)
+        if arg:
+            line += " " + arg
+        try:
+            out = admin(line)
+        except OSError as e:
+            print("daemon not reachable: %s" % e, file=sys.stderr)
+            return 1
+        print(out, end="")
+        return 1 if out.startswith("error") else 0
+    return run
+
+
+def cmd_stmt(args):
+    if args.verb == "add":
+        if not args.query:
+            print("stmt add needs a query", file=sys.stderr)
+            return 2
+        query = " ".join(" ".join(args.query).split())
+        line = "stmt add %s %s" % (args.name, query)
+    else:
+        line = "stmt rm %s" % args.name
+    try:
+        out = admin(line)
+    except OSError as e:
+        print("daemon not reachable: %s" % e, file=sys.stderr)
+        return 1
+    print(out, end="")
+    return 1 if out.startswith("error") else 0
+
+
+def cmd_conf(args):
+    try:
+        out = admin("%s %s %s" % (args.cmd, args.verb, args.value))
+    except OSError as e:
+        print("daemon not reachable: %s" % e, file=sys.stderr)
+        return 1
+    print(out, end="")
+    return 1 if out.startswith("error") else 0
+
+
+def main():
+    def parser(**kw):
+        try:
+            return argparse.ArgumentParser(color=False, **kw)
+        except TypeError:
+            return argparse.ArgumentParser(**kw)
+
+    p = parser(prog="barnacle", description=__doc__,
+               formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-c", "--config",
+                   default=os.environ.get("BARNACLE_CONF", "/etc/barnacle/barnacle.conf"))
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    up = sub.add_parser("up")
+    up.add_argument("--monitor", choices=["on", "off"], default="on")
+    up.set_defaults(fn=cmd_up)
+    sub.add_parser("down").set_defaults(fn=cmd_down)
+    sub.add_parser("reload").set_defaults(fn=simple("reload"))
+    sub.add_parser("status").set_defaults(fn=simple("status"))
+    sub.add_parser("config").set_defaults(fn=simple("config"))
+    sub.add_parser("procs").set_defaults(fn=simple("procs"))
+    for name in ("cli", "port"):
+        sp = sub.add_parser(name)
+        sp.add_argument("verb", choices=["add", "rm"])
+        sp.add_argument("value")
+        sp.set_defaults(fn=cmd_conf)
+    st = sub.add_parser("stmt")
+    st.add_argument("verb", choices=["add", "rm"])
+    st.add_argument("name")
+    st.add_argument("query", nargs="*")
+    st.set_defaults(fn=cmd_stmt)
+    mon = sub.add_parser("monitor")
+    mon.add_argument("arg", choices=["on", "off"])
+    mon.set_defaults(fn=simple("monitor"))
+    for name in ("attach", "detach", "enable"):
+        sp = sub.add_parser(name)
+        sp.add_argument("arg", nargs="?", metavar="pid")
+        sp.set_defaults(fn=simple(name))
+
+    args = p.parse_args()
+    args.config = os.path.abspath(args.config)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

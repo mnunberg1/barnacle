@@ -1,0 +1,90 @@
+# The Barnacle daemon. One per node, in the host PID namespace, so it can see
+# the workloads' processes and attach to them. Not privileged: it has only the
+# capabilities it needs (BPF, PERFMON, NET_ADMIN, SYS_PTRACE) and no AppArmor
+# profile. It pins its BPF maps and links under the node's /sys/fs/bpf, so they
+# outlive a daemon restart. The config and statement files live on the node
+# too, in /var/lib/barnacle, so `barnacle cli/port/stmt add/rm` can edit them;
+# the init container copies the ConfigMap's copies there the first time. They
+# come from the "barnacle" ConfigMap:
+#   kubectl create configmap barnacle --from-file=k8s_demo/barnacle/barnacle.conf \
+#       --from-file=k8s_demo/barnacle/statements.yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: barnacle
+spec:
+  selector:
+    matchLabels:
+      app: barnacle
+  template:
+    metadata:
+      labels:
+        app: barnacle
+    spec:
+      hostPID: true
+      securityContext:
+        appArmorProfile:
+          type: Unconfined
+      initContainers:
+        - name: statements
+          image: barnacle:1
+          imagePullPolicy: Never
+          command:
+            - sh
+            - -c
+            - |
+              [ -f /var/lib/barnacle/barnacle.conf ] || cp /etc/barnacle/barnacle.conf /var/lib/barnacle/
+              [ -f /var/lib/barnacle/statements.yaml ] || cp /etc/barnacle/statements.yaml /var/lib/barnacle/
+          securityContext:
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/barnacle
+            - name: state
+              mountPath: /var/lib/barnacle
+      containers:
+        - name: daemon
+          image: barnacle:1
+          imagePullPolicy: Never
+          command: ["bncl-daemon", "-c", "/var/lib/barnacle/barnacle.conf", "--monitor=off"]
+          env:
+            - name: BARNACLE_CONF
+              value: /var/lib/barnacle/barnacle.conf
+          securityContext:
+            capabilities:
+              drop: [ALL]
+              add: [BPF, PERFMON, NET_ADMIN, SYS_PTRACE, DAC_READ_SEARCH]
+          ports:
+            - containerPort: 8099
+          volumeMounts:
+            - name: config
+              mountPath: /etc/barnacle
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: HostToContainer
+            - name: state
+              mountPath: /var/lib/barnacle
+      volumes:
+        - name: state
+          hostPath:
+            path: /var/lib/barnacle
+            type: DirectoryOrCreate
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory
+        - name: config
+          configMap:
+            name: barnacle
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: barnacle
+spec:
+  selector:
+    app: barnacle
+  ports:
+    - port: 8099
+      targetPort: 8099

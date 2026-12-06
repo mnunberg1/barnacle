@@ -1,0 +1,38 @@
+{% extends "shop/base.html" %}
+{% load humanize %}
+{% block title %}Goats{% endblock %}
+{% block content %}
+<h1 style="margin-top:28px">Goats</h1>
+<div class="split">
+  <form class="panel filters">
+    <label>Breed</label>
+    <select name="breed"><option value="">Any breed</option>{% for b in breeds %}<option value="{{ b.slug }}" {% if f.breed == b.slug %}selected{% endif %}>{{ b.name }}</option>{% endfor %}</select>
+    <label>Sex</label>
+    <select name="sex"><option value="">Either</option><option value="F" {% if f.sex == "F" %}selected{% endif %}>Doe</option><option value="M" {% if f.sex == "M" %}selected{% endif %}>Buck</option></select>
+    <label>Born in</label>
+    <select name="origin"><option value="">Anywhere</option>{% for o in origins %}<option {% if f.origin == o %}selected{% endif %}>{{ o }}</option>{% endfor %}</select>
+    <label>Within (km)</label><input name="max_km" inputmode="numeric" value="{{ f.max_km }}" placeholder="any">
+    <label>Max price ($)</label><input name="max_price" inputmode="numeric" value="{{ f.max_price }}" placeholder="any">
+    <label>Max age (years)</label><input name="max_age" inputmode="numeric" value="{{ f.max_age }}" placeholder="any">
+    <label>Sort</label>
+    <select name="sort">
+      <option value="newest">Newest</option>
+      <option value="price" {% if f.sort == "price" %}selected{% endif %}>Price: low to high</option>
+      <option value="-price" {% if f.sort == "-price" %}selected{% endif %}>Price: high to low</option>
+      <option value="distance" {% if f.sort == "distance" %}selected{% endif %}>Closest</option>
+      <option value="youngest" {% if f.sort == "youngest" %}selected{% endif %}>Youngest</option>
+    </select>
+    <label><input type="checkbox" name="all" value="1" {% if f.all == "1" %}checked{% endif %}> Include goats not for sale</label>
+    <p><button class="btn btn-primary" style="width:100%;margin-top:12px">Apply</button></p>
+  </form>
+  <div>
+    <p class="muted">{{ page.paginator.count|intcomma }} goats</p>
+    <div class="grid">{% for g in page %}{% include "shop/_goat_card.html" %}{% empty %}<p>No goats match.</p>{% endfor %}</div>
+    <div class="pager">
+      {% if page.has_previous %}<a class="btn btn-sm" href="?{{ query }}&page={{ page.previous_page_number }}">← Previous</a>{% endif %}
+      <span class="muted">Page {{ page.number }} of {{ page.paginator.num_pages }}</span>
+      {% if page.has_next %}<a class="btn btn-sm" href="?{{ query }}&page={{ page.next_page_number }}">Next →</a>{% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}

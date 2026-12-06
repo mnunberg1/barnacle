@@ -1,0 +1,10 @@
+{% extends "shop/base.html" %}
+{% block title %}Log in{% endblock %}
+{% block content %}
+<div class="auth panel">
+  <h1>Log in</h1>
+  <p class="muted">Try <b>user</b> / <b>user</b>.</p>
+  <form class="form" method="post">{% csrf_token %}{{ form.as_p }}<input type="hidden" name="next" value="{{ next }}"><button class="btn btn-primary">Log in</button></form>
+  <p class="muted">New here? <a href="{% url 'register' %}">Join the exchange</a>.</p>
+</div>
+{% endblock %}

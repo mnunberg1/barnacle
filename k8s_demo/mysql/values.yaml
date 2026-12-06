@@ -1,0 +1,92 @@
+# Percona Server for MySQL, one instance, sized for a laptop.
+# The unsafeFlags allow a single server, a single orchestrator, no proxy and
+# no backups, which the operator refuses by default because it cannot fail over.
+fullnameOverride: mysql
+updateStrategy: RollingUpdate
+
+unsafeFlags:
+  asyncFailoverWithPossibleDataLoss: true
+  mysqlSize: true
+  proxy: true
+  proxySize: true
+  orchestratorSize: true
+
+mysql:
+  clusterType: async
+  size: 1
+  configuration: |
+    general_log=ON
+    general_log_file=/var/lib/mysql/general.log
+    # The data is ~150 MB. A fixed pool leaves room under the memory limit.
+    innodb_buffer_pool_size=1G
+    # Whole statements in performance_schema, so PMM's Query Analytics shows
+    # Django's long queries in full.
+    max_digest_length=4096
+    performance_schema_max_digest_length=4096
+    performance_schema_max_sql_text_length=4096
+    # A page can run dozens of statements; keep the slow one in the history
+    # long enough for Query Analytics to sample it as an example.
+    performance_schema_events_statements_history_size=200
+  resources:
+    requests:
+      memory: 2Gi
+      cpu: 500m
+    limits:
+      memory: 4Gi
+      cpu: "2"
+  volumeSpec:
+    pvc:
+      resources:
+        requests:
+          storage: 5Gi
+
+proxy:
+  haproxy:
+    enabled: false
+  router:
+    enabled: false
+
+# Orchestrator tracks which server is the primary; the operator asks it.
+orchestrator:
+  enabled: true
+  size: 1
+  volumeSpec: null   # the chart's default is rejected by the CRD
+  resources:
+    requests:
+      memory: 128M
+      cpu: 100m
+
+backup:
+  enabled: false
+
+logcollector:
+  enabled: false
+
+# PMM monitors MySQL from PMM's own agent, not from a sidecar here.
+pmm:
+  enabled: false
+
+# Fixed passwords for the operator's own users, so root is root:root.
+passwords:
+  root: root
+  monitor: monitor
+  operator: operator
+  replication: replication
+  orchestrator: orchestrator
+  heartbeat: heartbeat
+  xtrabackup: xtrabackup
+
+# The applications' database user, user:user. Its password comes from the
+# secret mysql-user (key: password), made before installing.
+users:
+  - name: user
+    passwordSecretRef:
+      name: mysql-user
+      key: password
+    dbs:
+      - shop
+      - sbtest
+    hosts:
+      - "%"
+    grants:
+      - ALL PRIVILEGES

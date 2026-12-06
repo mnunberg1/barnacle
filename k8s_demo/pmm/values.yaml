@@ -1,0 +1,26 @@
+# PMM server, admin:admin. The https port is pinned to the NodePort kind maps
+# to https://localhost:8443.
+secret:
+  pmm_password: admin
+
+service:
+  name: monitoring-service
+  type: NodePort
+  ports:
+    - port: 443
+      targetPort: https
+      protocol: TCP
+      name: https
+      nodePort: 30443
+    - port: 80
+      targetPort: http
+      protocol: TCP
+      name: http
+
+storage:
+  size: 5Gi
+
+# Lets Grafana load the Barnacle plugin, which is not signed by Grafana Labs.
+# This replaces PMM's own list, so PMM's plugins are repeated here.
+pmmEnv:
+  GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS: pmm-app,pmm-update,pmm-qan-app-panel,pmm-pt-summary-panel,pmm-pt-summary-datasource,pmm-compat-app,barnacle-app,barnacle-panel

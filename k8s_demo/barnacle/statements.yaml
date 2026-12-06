@@ -1,0 +1,9 @@
+# Statements Barnacle may serve from the cache. See doc/statement-matching.md.
+# Starts with no statements: nothing is cached until they are added.
+
+defaults:
+  # Every hit goes to Valkey, so PMM's Valkey dashboards show the cache working.
+  storage: remote-only
+  expiration: 5m
+  # A template keeps at most this many instances; the least recently used go first.
+  max_variants: 100

@@ -1,0 +1,11 @@
+{% extends "shop/base.html" %}
+{% block title %}Breeds{% endblock %}
+{% block content %}
+<h1 style="margin-top:28px">Breeds</h1>
+<div class="grid">
+{% for b in breeds %}
+  <a class="card" href="{% url 'breed' b.slug %}"><div class="breed-swatch" style="background:{{ b.color }};height:100px">{{ b.name }}</div>
+  <div class="card-body"><div class="chips"><span class="chip">{{ b.purpose }}</span><span class="chip">{{ b.origin }}</span></div><div class="muted">from ${{ b.base_price|floatformat:0 }}</div></div></a>
+{% endfor %}
+</div>
+{% endblock %}

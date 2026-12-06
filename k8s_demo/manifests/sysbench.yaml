@@ -1,0 +1,89 @@
+# sysbench's "broad" workload (sysbench/broad.lua) against MySQL, as user:user,
+# database sbtest.
+#   sysbench-prepare  creates and fills the tables, one thread per table, then exits
+#   sysbench          runs the workload until it is scaled to 0
+# Barnacle needs plain statements over TLS: --db-ps-mode=disable sends no
+# prepared statements, and --mysql-ssl=on encrypts. With it on, sysbench reads
+# its TLS files from the working directory under fixed names; they come from
+# the operator's mysql-ssl secret.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sysbench-prepare
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: sysbench
+          image: sysbench:1
+          imagePullPolicy: Never
+          workingDir: /tls
+          args:
+            - broad
+            - --mysql-host=mysql-mysql-0.mysql-mysql.demo
+            - --mysql-user=user
+            - --mysql-password=user
+            - --mysql-db=sbtest
+            - --mysql-ssl=on
+            - --tables=4
+            - --table_size=1000000
+            - --threads=4
+            - prepare
+          volumeMounts:
+            - name: tls
+              mountPath: /tls
+      volumes:
+        - name: tls
+          secret:
+            secretName: mysql-ssl
+            items:
+              - { key: ca.crt, path: cacert.pem }
+              - { key: tls.crt, path: client-cert.pem }
+              - { key: tls.key, path: client-key.pem }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sysbench
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sysbench
+  template:
+    metadata:
+      labels:
+        app: sysbench
+    spec:
+      containers:
+        - name: sysbench
+          image: sysbench:1
+          imagePullPolicy: Never
+          workingDir: /tls
+          args:
+            - broad
+            - --mysql-host=mysql-mysql-0.mysql-mysql.demo
+            - --mysql-user=user
+            - --mysql-password=user
+            - --mysql-db=sbtest
+            - --mysql-ssl=on
+            - --db-ps-mode=disable
+            # concurrent connections
+            - --threads=8
+            # run forever; print throughput and latency every 10s
+            - --time=0
+            - --report-interval=10
+            - run
+          volumeMounts:
+            - name: tls
+              mountPath: /tls
+      volumes:
+        - name: tls
+          secret:
+            secretName: mysql-ssl
+            items:
+              - { key: ca.crt, path: cacert.pem }
+              - { key: tls.crt, path: client-cert.pem }
+              - { key: tls.key, path: client-key.pem }

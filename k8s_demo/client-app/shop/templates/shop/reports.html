@@ -1,0 +1,15 @@
+{% extends "shop/base.html" %}
+{% block title %}Stats{% endblock %}
+{% block content %}
+<h1 style="margin-top:28px">Stats</h1>
+<div class="panel"><table>
+  <tr><td><a href="{% url 'leaderboard' %}">Dairy leaderboard</a></td></tr>
+  <tr><td><a href="{% url 'traders' %}">Top traders</a></td></tr>
+  <tr><td><a href="{% url 'regions' %}">Regions</a></td></tr>
+  <tr><td><a href="{% url 'origins' %}">Countries of birth</a></td></tr>
+  <tr><td><a href="{% url 'ratings' %}">Ratings</a></td></tr>
+  <tr><td><a href="{% url 'prices' %}">Asking prices</a></td></tr>
+  <tr><td>Best breeds by purpose: {% for p in purposes %}<a href="{% url 'purpose_board' p %}">{{ p }}</a> {% endfor %}</td></tr>
+  <tr><td>Breed markets: {% for b in breeds %}<a href="{% url 'breed_stats' b.slug %}">{{ b.name }}</a> {% endfor %}</td></tr>
+</table></div>
+{% endblock %}

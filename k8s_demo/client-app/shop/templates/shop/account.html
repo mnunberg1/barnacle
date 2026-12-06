@@ -1,0 +1,9 @@
+{% extends "shop/base.html" %}
+{% load goats %}
+{% block title %}Your profile{% endblock %}
+{% block content %}
+<div class="auth panel" style="max-width:560px">
+  <div class="profile-head">{% avatar user 72 %}<h1 style="margin:0">Your profile</h1></div>
+  <form class="form" method="post" enctype="multipart/form-data" style="margin-top:18px">{% csrf_token %}{{ form.as_p }}<button class="btn btn-primary">Save</button></form>
+</div>
+{% endblock %}

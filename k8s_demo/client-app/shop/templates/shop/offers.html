@@ -1,0 +1,22 @@
+{% extends "shop/base.html" %}
+{% load goats %}
+{% block title %}Offers{% endblock %}
+{% block content %}
+<h1 style="margin-top:28px">Offers</h1>
+<div class="split-2">
+  <div class="panel"><h3>For your goats</h3>
+    <ul class="list">{% for o in incoming %}
+      <li>{% avatar o.buyer 34 %}<span class="grow"><a href="{% url 'person' o.buyer.username %}">{{ o.buyer|display }}</a> wants <a href="{% url 'goat' o.goat.tag %}">{{ o.goat.name }}</a> for {% if o.amount %}${{ o.amount }}{% endif %}{% if o.swap_goat %}{% if o.amount %} + {% endif %}<a href="{% url 'goat' o.swap_goat.tag %}">{{ o.swap_goat.name }}</a>{% endif %}<div class="muted">{{ o.message }}</div></span>
+        <form method="post" action="{% url 'offer_action' o.pk 'accept' %}">{% csrf_token %}<button class="btn btn-sm btn-primary">Accept</button></form>
+        <form method="post" action="{% url 'offer_action' o.pk 'decline' %}">{% csrf_token %}<button class="btn btn-sm btn-danger">Decline</button></form></li>
+    {% empty %}<li class="muted">Nobody has made you an offer yet.</li>{% endfor %}</ul>
+  </div>
+  <div class="panel"><h3>You offered</h3>
+    <ul class="list">{% for o in outgoing %}
+      <li><span class="grow"><a href="{% url 'goat' o.goat.tag %}">{{ o.goat.name }}</a> from {{ o.seller|display }}: {% if o.amount %}${{ o.amount }}{% endif %}{% if o.swap_goat %} + {{ o.swap_goat.name }}{% endif %}</span>
+        <span class="chip">{{ o.status }}</span>
+        {% if o.status == "open" %}<form method="post" action="{% url 'offer_action' o.pk 'withdraw' %}">{% csrf_token %}<button class="btn btn-sm">Withdraw</button></form>{% endif %}</li>
+    {% empty %}<li class="muted">You have not made any offers.</li>{% endfor %}</ul>
+  </div>
+</div>
+{% endblock %}

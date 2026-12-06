@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="CLionExternalBuildManager">
+    <target id="D0D46455-CA74-4108-B5A6-6DBD2C279D80" name="barnacle (container)" defaultType="TOOL">
+      <configuration id="B93F1AAB-D891-4D5C-8E1A-264EB0879006" name="barnacle (container)">
+        <build type="TOOL">
+          <tool actionId="Tool_Barnacle_Build" />
+        </build>
+        <clean type="TOOL">
+          <tool actionId="Tool_Barnacle_Clean" />
+        </clean>
+      </configuration>
+    </target>
+  </component>
+</project>

@@ -1,70 +1,32 @@
-# barnacle - what to cache, where the cache is, and what to attach to.
+# barnacle - see doc/config-options.md for every option and its default.
 #
-# Runs on the host; container processes are visible through /proc like any
-# others, so no container runtime is required.
-#
-# This file is deployment-specific: which processes to attach to, which
-# container they run in, and where Valkey lives all vary by machine. Copy
-# this to barnacle.conf (gitignored) and fill in your own values rather than
-# editing this template in place.
+# Copy this to barnacle.conf (gitignored) and fill in local values:
 #
 #   cp config/barnacle.conf.example config/barnacle.conf
-#
-# For a config that works out of the box against the bundled demo
-# environment, see demo/config/barnacle.conf instead.
 
-# --- the daemon ----------------------------------------------------------
-#
-# `barnacle start-server` builds the daemon's command line from these.
+[hijack]
+intercept_port = 3306
+# intercept_host = 10.0.0.5
+# mode,"argv0" "arg regex" ...; mode is on_load, on_demand or exclude
+intercept_cli = on_demand,"python3" "my_app\.py"
 
-valkey_host = 127.0.0.1
-valkey_port = 6379
+[valkey]
+valkey_uri = valkey://127.0.0.1:6379
+valkey_db = 0
 
-# The statement list, and how long a cached response stays good for. Editing
-# the list and running `barnacle reload-config` is how a change reaches a
-# running daemon and every attached client, with nothing restarted.
-#
-# Global rather than per-target because the daemon owns ONE cache; a list per
-# target would need a daemon per target. A target may still name its own, and
-# start-server falls back to the first one that does.
-statements  = config/cache.list
-ttl         = 60
+[connections]
+# trans_proto = auto
+# no_txns = false
+# track_new = false
 
-# Which port counts as MySQL, for classifying connections. A target may
-# override it.
-mysql_port  = 3306
+[resources]
+# dpipes_max = 4096
+# dpipe_splice_timeout = 100ms
+# dpipe_cache_get_timeout = 1s
+# pid_max = 10240
 
-# How many connections may be hijacked at once. Omit for the daemon's own
-# default, which is enough for anything but a large connection pool.
-# pipes     = 64
+[statements]
+statement_match_path = config/statements.yaml
 
-# There are two cache tiers. Valkey is the shared one. The other is a per-host
-# copy in the BPF arena, which every attached process has mapped, so a hit
-# there is a memory read: no round trip, and no command sent to anybody.
-#
-# Turn it off to send every lookup to Valkey instead. Worth it when the shared
-# copy needs to be the only authority -- an expiry or a delete then takes
-# effect at the next lookup rather than whenever each host's copy ages out --
-# and when you want every hit to be visible in MONITOR. The cost is a round
-# trip on the hot path, and no cache at all while Valkey is unreachable, since
-# there is no longer a local copy to fall back on. That degrades to passing
-# queries through, which is safe.
-#
-# `barnacle reload-config` applies a change to this without restarting.
-# local_cache = off
-
-# --- what to attach to ---------------------------------------------------
-#
-# `bin` is the program's name, matched exactly and case-insensitively --
-# never as a substring, or `mysql` would also match `mysqld` and a config
-# meaning "the mysql CLI" would try to attach to the server. A leading path is
-# trimmed, so `/usr/bin/python3` and `python3` both work; what is compared is
-# /proc/<pid>/comm, which the kernel truncates to 15 characters.
-#
-# `cmdline` and `container` are case-insensitive substrings. A target with no
-# matchers at all is rejected, since it would match every process on the host.
-
-[target my-app]
-bin       = python3
-cmdline   = my_app.py
-container = my-app-container
+[admin]
+# admin_http = 127.0.0.1:8099

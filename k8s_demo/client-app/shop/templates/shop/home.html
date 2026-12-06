@@ -1,0 +1,24 @@
+{% extends "shop/base.html" %}
+{% load humanize %}
+{% block title %}Home{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>Find your herd's next favourite goat.</h1>
+  <p>Browse goats from farms across the region, trade with fellow keepers, and swap the escape artist for the one who stays inside the fence.</p>
+  <a class="btn" href="{% url 'goats' %}">Browse goats</a>
+  <div class="stats">
+    <div><b>{{ for_sale|intcomma }}</b>goats for sale</div>
+    <div><b>{{ traders|intcomma }}</b>keepers trading</div>
+    <div><b>{{ breeds|length }}</b>breeds</div>
+  </div>
+</section>
+<h2>Just listed</h2>
+<div class="grid">{% for g in featured %}{% include "shop/_goat_card.html" %}{% endfor %}</div>
+<h2>Breeds</h2>
+<div class="grid grid-tight">
+{% for b in breeds %}
+  <a class="card" href="{% url 'breed' b.slug %}"><div class="breed-swatch" style="background:{{ b.color }}">{{ b.name }}</div>
+  <div class="card-body muted">{{ b.purpose|title }} · {{ b.origin }}</div></a>
+{% endfor %}
+</div>
+{% endblock %}

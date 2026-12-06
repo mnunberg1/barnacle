@@ -1,0 +1,6 @@
+{% extends "shop/base.html" %}
+{% block title %}Search{% endblock %}
+{% block content %}
+<h1 style="margin-top:28px">Goats described as “{{ q }}”</h1>
+<div class="grid">{% for g in rows %}{% include "shop/_goat_card.html" %}{% empty %}<p class="muted">No goats match.</p>{% endfor %}</div>
+{% endblock %}

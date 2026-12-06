@@ -1,0 +1,54 @@
+{% extends "shop/base.html" %}
+{% load goats %}
+{% block title %}{{ goat.name }}{% endblock %}
+{% block content %}
+<div class="split-2" style="margin-top:28px">
+  <div>
+    <div class="card">{% goat_art goat %}</div>
+    <div class="panel" style="margin-top:18px">
+      <h3>History</h3>
+      <ul class="list">
+      {% for t in history %}
+        <li>{% avatar t.to_user 30 %}<span class="grow"><a href="{% url 'person' t.to_user.username %}">{{ t.to_user|display }}</a> got {{ goat.name }} from <a href="{% url 'person' t.from_user.username %}">{{ t.from_user|display }}</a>{% if t.swap %} in a swap{% else %} for ${{ t.price }}{% endif %}</span><span class="muted">{{ t.created|date:"M j, Y" }}</span></li>
+      {% empty %}<li class="muted">Never traded.</li>{% endfor %}
+      </ul>
+    </div>
+  </div>
+  <div>
+    <h1>{{ goat.name }} <span class="muted" style="font-size:1rem">{{ goat.tag }}</span></h1>
+    <div class="chips"><span class="chip"><span class="chip-dot" style="background:{{ goat.breed.color }}"></span><a href="{% url 'breed' goat.breed.slug %}">{{ goat.breed.name }}</a></span><span class="chip">{{ goat.get_sex_display }}</span><span class="chip">{{ goat.color }}</span></div>
+    <p>{{ goat.description }}</p>
+    <div class="facts">
+      <div class="fact"><span>Age</span>{{ goat.birth_date|age }}</div>
+      <div class="fact"><span>Weight</span>{{ goat.weight_kg }} kg</div>
+      <div class="fact"><span>Born in</span>{{ goat.origin }}</div>
+      <div class="fact"><span>Lives in</span>{{ goat.location.name }}</div>
+      <div class="fact"><span>Distance</span>{{ goat.location.distance_km }} km</div>
+      <div class="fact"><span>Region</span>{{ goat.location.region }}</div>
+    </div>
+    <div class="panel">
+      <div style="display:flex;align-items:center;gap:12px">
+        {% avatar goat.owner 44 %}
+        <div class="grow">Kept by <a href="{% url 'person' goat.owner.username %}">{{ goat.owner|display }}</a>{% if goat.owner.profile.breed %}<div class="muted">a proud {{ goat.owner.profile.breed.name }} person</div>{% endif %}</div>
+        {% if goat.for_sale %}<div class="price" style="font-size:1.4rem">${{ goat.price }}</div>{% endif %}
+      </div>
+      {% if user.is_authenticated and user.id != goat.owner_id %}
+        {% if goat.for_sale %}<form method="post" action="{% url 'goat_buy' goat.tag %}" style="margin-top:14px">{% csrf_token %}<button class="btn btn-primary">Buy now for ${{ goat.price }}</button></form>{% endif %}
+        <h3 style="margin-top:18px">Make an offer</h3>
+        <form class="form" method="post" action="{% url 'goat_offer' goat.tag %}">{% csrf_token %}{{ form.as_p }}<button class="btn">Send offer</button></form>
+      {% elif user.id == goat.owner_id %}
+        <form class="form" method="post" action="{% url 'herd_update' goat.tag %}" style="margin-top:14px">{% csrf_token %}
+          <input type="hidden" name="next" value="{{ request.path }}">
+          <label><input type="checkbox" name="for_sale" {% if goat.for_sale %}checked{% endif %}> For sale</label>
+          <p><input name="price" value="{{ goat.price|floatformat:0 }}" inputmode="numeric"></p>
+          <button class="btn">Save</button></form>
+        <h3 style="margin-top:18px">Open offers</h3>
+        <ul class="list">{% for o in offers %}<li>{% avatar o.buyer 30 %}<span class="grow">{{ o.buyer|display }} offers {% if o.amount %}${{ o.amount }}{% endif %}{% if o.swap_goat %}{% if o.amount %} + {% endif %}{{ o.swap_goat.name }}{% endif %}<div class="muted">{{ o.message }}</div></span>
+          <form method="post" action="{% url 'offer_action' o.pk 'accept' %}">{% csrf_token %}<button class="btn btn-sm btn-primary">Accept</button></form></li>{% empty %}<li class="muted">No open offers.</li>{% endfor %}</ul>
+      {% else %}
+        <p style="margin-top:14px"><a class="btn btn-primary" href="{% url 'login' %}?next={{ request.path }}">Log in to trade</a></p>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}

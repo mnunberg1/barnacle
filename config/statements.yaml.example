@@ -1,0 +1,21 @@
+# Statements the transparent cache is allowed to serve.
+# See doc/data-and-queries.md for the options.
+#
+# List the queries that cost something. A statement here is a promise that its
+# result is worth reusing for its expiration; anything not listed is passed
+# through untouched. A `?` in place of a value makes a template, with one cache
+# entry per value.
+#
+# Copy this to statements.yaml (gitignored) and list your own queries.
+#
+#   cp config/statements.yaml.example config/statements.yaml
+#
+# After editing, apply it without restarting anything:
+#
+#   barnacle reload
+
+---
+statement:
+  name: my-table-by-id
+  query: SELECT * FROM my_table WHERE id = ?
+  max_variants: 1000

@@ -1,0 +1,101 @@
+# The client app (the goat exchange): gunicorn running Django, a volume for
+# uploaded avatars, and a NodePort so kind maps it to http://localhost:8000.
+# The "migrate" init container creates the tables and loads the shared data
+# from k8s_demo/data (the node's /data, see kind.yaml); the app starts only
+# once it has finished.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: client-app-media
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: client-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: client-app
+  template:
+    metadata:
+      labels:
+        app: client-app
+    spec:
+      initContainers:
+        - name: migrate
+          image: client-app:1
+          imagePullPolicy: Never
+          command: ["sh", "-c", "python3 manage.py migrate && python3 manage.py loadgoats"]
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-user
+                  key: password
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              readOnly: true
+      containers:
+        - name: web
+          image: client-app:1
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /breeds/
+              port: 8000
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 6
+          env:
+            - name: MEDIA_ROOT
+              value: /media
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-user
+                  key: password
+          securityContext:
+            runAsUser: 65534
+            runAsGroup: 65534
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: media
+              mountPath: /media
+      volumes:
+        - name: data
+          hostPath:
+            path: /data
+            type: Directory
+        - name: tmp
+          emptyDir: {}
+        - name: media
+          persistentVolumeClaim:
+            claimName: client-app-media
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: client-app
+spec:
+  type: NodePort
+  selector:
+    app: client-app
+  ports:
+    - port: 8000
+      targetPort: 8000
+      nodePort: 30080

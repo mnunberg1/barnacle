@@ -1,0 +1,10 @@
+{% extends "shop/base.html" %}
+{% load goats %}
+{% block title %}Top traders{% endblock %}
+{% block content %}
+<h1 style="margin-top:28px">Top traders</h1>
+<div class="panel"><table>
+  <tr><th></th><th>Keeper</th><th>Sales</th><th>Purchases</th><th>Revenue</th><th>Last purchase</th></tr>
+  {% for u in rows %}<tr><td>{% avatar u 30 %}</td><td><a href="{% url 'person' u.username %}">{{ u|display }}</a></td><td>{{ u.sales }}</td><td>{{ u.buys }}</td><td>${{ u.revenue|floatformat:0 }}</td><td class="muted">{{ u.last_buy|date:"M j, Y" }}</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

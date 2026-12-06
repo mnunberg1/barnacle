@@ -1,0 +1,13 @@
+{% load goats %}<a class="card goat-card" href="{% url 'goat' g.tag %}">
+  {% goat_art g %}
+  <div class="card-body">
+    <h3>{{ g.name }} <span class="muted">· {{ g.breed.name }}</span></h3>
+    <div class="chips">
+      <span class="chip">{{ g.get_sex_display }}</span>
+      <span class="chip">{{ g.birth_date|age }}</span>
+      <span class="chip">{{ g.location.distance_km }} km</span>
+    </div>
+    <div class="muted">{{ g.location.name }}</div>
+    {% if g.for_sale %}<div class="price">${{ g.price }}</div>{% else %}<div class="muted">Not for sale</div>{% endif %}
+  </div>
+</a>

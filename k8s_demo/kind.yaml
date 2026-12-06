@@ -1,0 +1,20 @@
+# One-node cluster. The NodePorts are mapped to the Mac so the client app, PMM
+# and k6's dashboard open in a browser without port-forwarding. k8s_demo/data
+# (the shared goat data) is mounted into the node at /data; create the cluster
+# from the repository root so the relative path resolves.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: demo
+nodes:
+  - role: control-plane
+    extraMounts:
+      - hostPath: k8s_demo/data
+        containerPath: /data
+        readOnly: true
+    extraPortMappings:
+      - containerPort: 30080   # client app
+        hostPort: 8000
+      - containerPort: 30443   # PMM
+        hostPort: 8443
+      - containerPort: 30665   # k6 web dashboard
+        hostPort: 5665

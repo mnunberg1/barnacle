@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type": "app",
+  "name": "Barnacle",
+  "id": "barnacle-app",
+  "info": {
+    "description": "Control the Barnacle query cache daemon",
+    "author": {
+      "name": "Barnacle"
+    },
+    "logos": {
+      "small": "img/barnacle.png",
+      "large": "img/barnacle.png"
+    },
+    "version": "1.0.0",
+    "updated": "2026-12-01"
+  },
+  "includes": [
+    {
+      "type": "page",
+      "name": "Barnacle",
+      "path": "/a/barnacle-app",
+      "role": "Admin",
+      "addToNav": true,
+      "defaultNav": true
+    }
+  ],
+  "routes": [
+    {
+      "path": "daemon/*",
+      "url": "{{ .JsonData.url }}",
+      "reqRole": "Admin"
+    }
+  ],
+  "dependencies": {
+    "grafanaDependency": ">=10.4.0",
+    "plugins": []
+  }
+}

@@ -17,7 +17,6 @@
 # Applied to the whole tree. Run it on what you touch and the diff stays
 # whitespace-free.
 ---
-Language: Cpp
 BasedOnStyle: LLVM
 
 UseTab: Never
@@ -25,26 +24,6 @@ IndentWidth: 4
 TabWidth: 4
 ContinuationIndentWidth: 4
 ColumnLimit: 100
-
-# Functions keep the opening brace on the same line; namespaces keep it on the
-# same line (`namespace x {`).
-BreakBeforeBraces: Custom
-BraceWrapping:
-  AfterCaseLabel: false
-  AfterClass: false
-  AfterControlStatement: Never
-  AfterEnum: false
-  AfterFunction: false
-  AfterNamespace: false
-  AfterStruct: false
-  AfterUnion: false
-  BeforeCatch: true
-  BeforeElse: true
-  BeforeWhile: true
-  IndentBraces: false
-  SplitEmptyFunction: false
-  SplitEmptyRecord: false
-  SplitEmptyNamespace: false
 
 # CLAUDE.md requires braces on every if/else body, including single
 # statements. clang-format cannot add them, but it must not remove them.
@@ -55,8 +34,8 @@ AllowShortBlocksOnASingleLine: Never
 AllowShortCaseLabelsOnASingleLine: false
 InsertBraces: true
 
-# `int *p`, not `int* p` -- the C convention, and what the tree uses.
-PointerAlignment: Right
+# `int* p`, not `int *p` -- `*` and `&` go with the type (CLAUDE.md).
+PointerAlignment: Left
 DerivePointerAlignment: false
 
 AlignAfterOpenBracket: Align
@@ -79,3 +58,20 @@ IncludeBlocks: Preserve
 AccessModifierOffset: -4
 NamespaceIndentation: None
 FixNamespaceComments: true
+
+---
+# C: the return type goes on its own line, e.g.
+#   static void
+#   name(int a) {
+Language: C
+BreakAfterReturnType: All
+
+---
+# C++: the same, and template declarations on their own line, e.g.
+#   template <typename A>
+#   class Foo {
+#   const Type&
+#   Class::function(args) {
+Language: Cpp
+BreakAfterReturnType: All
+BreakTemplateDeclarations: Yes

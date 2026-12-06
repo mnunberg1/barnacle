@@ -1,0 +1,30 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type": "panel",
+  "name": "Barnacle",
+  "id": "barnacle-panel",
+  "skipDataQuery": true,
+  "info": {
+    "description": "Barnacle control, and slow MySQL queries to cache, for dashboards",
+    "author": {
+      "name": "Barnacle"
+    },
+    "logos": {
+      "small": "img/barnacle.png",
+      "large": "img/barnacle.png"
+    },
+    "version": "1.0.0",
+    "updated": "2026-12-02"
+  },
+  "dependencies": {
+    "grafanaDependency": ">=10.4.0",
+    "plugins": [
+      {
+        "type": "app",
+        "id": "barnacle-app",
+        "name": "Barnacle",
+        "version": "1.0.0"
+      }
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+{% extends "shop/base.html" %}
+{% load goats %}
+{% block title %}{{ who|display }}{% endblock %}
+{% block content %}
+<div class="panel profile-head" style="margin-top:28px">
+  {% avatar who 96 %}
+  <div class="grow">
+    <h1 style="margin:0">{{ who|display }}</h1>
+    <div class="muted">@{{ who.username }}{% if who.profile.location %} · {{ who.profile.location }}{% endif %}</div>
+    {% if who.profile.breed %}<div class="chips"><span class="chip"><span class="chip-dot" style="background:{{ who.profile.breed.color }}"></span>Identifies as {{ who.profile.breed.name }}</span></div>{% endif %}
+    <p>{{ who.profile.bio }}</p>
+  </div>
+  {% if user == who %}<a class="btn" href="{% url 'account' %}">Edit profile</a>{% endif %}
+</div>
+<h2>Herd <span class="muted">({{ herd_n }})</span></h2>
+<div class="grid">{% for g in goats %}{% include "shop/_goat_card.html" %}{% empty %}<p class="muted">No goats.</p>{% endfor %}</div>
+<h2>Recent trades</h2>
+<div class="panel"><ul class="list">{% for t in trades %}
+  <li><span class="grow">Got <a href="{% url 'goat' t.goat.tag %}">{{ t.goat.name }}</a> from {{ t.from_user|display }}{% if not t.swap %} for ${{ t.price }}{% else %} in a swap{% endif %}</span><span class="muted">{{ t.created|date:"M j, Y" }}</span></li>
+{% empty %}<li class="muted">No trades yet.</li>{% endfor %}</ul></div>
+{% endblock %}

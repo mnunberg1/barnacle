@@ -1,0 +1,30 @@
+# Fork reproduction: k8s_demo/forktest/forktest.py in a pod of its own.
+#   kubectl create configmap forktest --from-file=k8s_demo/forktest/forktest.py
+#   kubectl apply -f k8s_demo/forktest/forktest.yaml
+#   kubectl exec ds/barnacle -c daemon -- barnacle attach <pid>   # during the "before" phase
+#   kubectl logs -f forktest
+# Args: seconds before the fork, seconds after it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: forktest
+spec:
+  restartPolicy: Never
+  containers:
+    - name: forktest
+      image: client-app:1
+      imagePullPolicy: Never
+      command: ["python3", "/t/forktest.py", "30", "60"]
+      env:
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: mysql-user
+              key: password
+      volumeMounts:
+        - name: t
+          mountPath: /t
+  volumes:
+    - name: t
+      configMap:
+        name: forktest
